@@ -10,6 +10,7 @@ Displays currently loaded local LLM models (from **Ollama**, **LM Studio**, **ll
 | --- | --- | --- | --- |
 | **Ollama** | `http://127.0.0.1:11434` | `GET /api/ps` | `POST /api/generate` (`keep_alive: 0`), `/api/embed` fallback, `ollama stop` fallback |
 | **LM Studio** | `http://127.0.0.1:1234` | `GET /api/v1/models` (`loaded_instances`), `/api/v0/models` & `/v1/models` fallback | `POST /api/v1/models/unload` (`instance_id`), `lms unload` fallback |
+| **LM Studio Bionic** | `http://127.0.0.1:1235` | `GET /api/v1/models` (`loaded_instances`), `/api/v0/models` & `/v1/models` fallback | `POST /api/v1/models/unload` (`instance_id`), `lms unload` fallback |
 | **llama.cpp** | `http://127.0.0.1:8080` | `GET /models` (router status) or `/v1/models` | `POST /models/unload`, or verified local `llama-server` `SIGTERM` |
 | **MLX / vLLM / OpenAI** | `http://127.0.0.1:8000` | `GET /v1/models` + local port process check (`lsof`/`ps`) | `POST /models/unload`, or verified local LLM server `SIGTERM` |
 

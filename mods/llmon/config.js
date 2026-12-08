@@ -51,6 +51,15 @@ export function defaultEndpoints() {
       builtin: true,
     },
     {
+      id: "lmstudio-bionic",
+      name: "LM Studio Bionic",
+      kind: "lmstudio",
+      url: "http://127.0.0.1:1235",
+      token: "",
+      enabled: true,
+      builtin: true,
+    },
+    {
       id: "llamacpp",
       name: "llama.cpp",
       kind: "llamacpp",
