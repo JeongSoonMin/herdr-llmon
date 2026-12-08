@@ -1,0 +1,43 @@
+# LLMon
+
+A local LLM model monitor and unload panel that lives in Herdr's sidebar right below `Agents`, showing currently loaded models across Ollama, LM Studio, llama.cpp, and MLX/vLLM/OpenAI-compatible servers alongside a floating Details & Endpoints window.
+
+## What you see
+
+- **Sidebar panel (`164px` tall, `min: 76`, `max: 360`):**
+  - **Header (`30px`):** `LLMon` title + live summary badge (`2 · 14.2G`, `idle`, `offline`, or `paused`), with a shortcut tooltip when `layout.toggle:llmon` is bound, plus `Clear` (when 2+ unloadable models are loaded), `↻` refresh, polling interval (`3s` / `10s` / `⏸`), and pop-out (`↗`) buttons.
+  - **Model rows:** Provider badge (`OL`, `LM`, `LC`, `MLX`, `vLLM`, `OA`), truncated model display name with full metadata tooltip, VRAM/memory size, and `×` unload button.
+  - **Empty / offline states:** Shows `No models loaded` with online server names when servers are running idle, or `No local LLM server running` with a `Configure endpoints ↗` button when none are reachable.
+- **Collapsed rail (`< 160px` wide):** Centered `LLM`, loaded model count, and total VRAM / `idle` / `off`; clicking opens the detail window.
+- **Floating detail & settings window (`540×600px`):**
+  - **Models tab:** Live endpoint status strip, `Unload All` control, and detailed cards per loaded model (VRAM, size, GPU%, quantization, parameter size, context length, TTL/PID, and `Unload` / `Stop Server`).
+  - **Endpoints tab:** Built-in and custom endpoints with `On`/`Off` toggle, `Test`, `Edit`, `Delete` (for custom endpoints), `Reset Defaults`, and an inline Add/Edit form supporting Provider Kind, Name, Base URL, and masked Bearer Token.
+
+## How it behaves
+
+- **Polling, persistence & auto-pause:** Polls enabled endpoints every `3s` (or `10s`) with a `2.5s` timeout using `Promise.race` + `cx.sleep`. Persists sidebar polling preferences in `localStorage` (`llmon.intervalMs`, `llmon.paused`) and endpoint config in `~/.config/herdr-app/data/llmon/config.json`. Automatically pauses when paused (`⏸`), when `window().visible === false`, or when `llmon` / `sidebar` is hidden in the active layout, resuming immediately when visible again.
+- **Cross-window sync:** Saving endpoint settings or unloading a model bumps `shared("llmon.revision")` so both the sidebar and floating window refresh immediately.
+- **Safe process fallback:** For local single-model OpenAI/llama.cpp servers that lack an HTTP `/models/unload` endpoint, `detectLocalServerProcess` inspects listening PIDs on localhost via `lsof` + `ps` and only allows `SIGTERM` on verified LLM server binaries (`llama-server`, `mlx_lm`, `mlx-serve`, `omlx`, `vllm`, `sglang`, `tabbyapi`, `koboldcpp`, etc.).
+- **Toggling:** Pressing `Cmd+Shift+O` (from `keys.json`) or running `Toggle LLMon sidebar` in the command palette toggles the `llmon` block via `layout.toggle:llmon`.
+
+## Built from
+
+- `mods/llmon/mod.json` (`place: "none"`, `"overlay": { "width": 540, "height": 600 }`, palette actions `layout.toggle` for `id: "llmon"` and `mod.open` for `name: "llmon"`).
+- `mods/llmon/config.js` (endpoint presets, URL/config validation, persistence in `data/llmon/config.json`).
+- `mods/llmon/providers.js` (HTTP polling & unload adapters for Ollama, LM Studio, llama.cpp, and OpenAI-compatible servers, plus localhost LLM process detection).
+- `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`), and `herdr`.
+- Layout placement: insert `{ "id": "llmon", "type": "block", "content": { "mod": "llmon" }, "size": { "px": 164 }, "min": 76, "max": 360 }` into `sidebar-lists.children` right after `agents` in the user's active personal layout (only cloning if on a shipped read-only layout).
+- `keys.json`: `"global": { "cmd-shift-o": "layout.toggle:llmon" }`.
+
+## Watch out
+
+- Never edit shipped layouts directly; edit the user's active personal layout in place (or clone first if currently on a shipped layout).
+- `checking()` is guarded in `init()`, `loadConfig()`, and `saveConfig()` so `herdr-app check` does not perform network requests, write config files, or start timers.
+- Note that `cmd-shift-l` is bound by default to `layout.switch` in Herdr, so `llmon` uses `cmd-shift-o`.
+
+## Done when
+
+- `herdr-app check ~/.config/herdr-app/mods/llmon` exits `0`.
+- `herdr-app status` reports `"errors": []`.
+- `LLMon` renders in the sidebar right under `Agents` and above `Macmon` (or at the bottom of `sidebar-lists`), and `↗` opens the `540×600` Details & Endpoints window cleanly.
+- Pressing `Cmd+Shift+O` (or running `herdr-app do layout.toggle '{"id":"llmon"}'`) hides and restores the `LLMon` sidebar block cleanly.

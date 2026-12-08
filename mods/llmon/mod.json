@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "overlay": {
+    "width": 540,
+    "height": 600
+  },
+  "palette": [
+    {
+      "title": "Toggle LLMon sidebar",
+      "command": "layout.toggle",
+      "args": { "id": "llmon" },
+      "words": "llmon llm local models ollama lmstudio llama mlx vllm unload vram"
+    },
+    {
+      "title": "Open LLMon settings & details",
+      "command": "mod.open",
+      "args": { "name": "llmon" },
+      "words": "llmon llm local models ollama lmstudio llama mlx vllm unload endpoints"
+    }
+  ]
+}

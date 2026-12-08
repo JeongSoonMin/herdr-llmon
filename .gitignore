@@ -1,0 +1,4 @@
+.DS_Store
+jsconfig.json
+*.d.ts
+node_modules/

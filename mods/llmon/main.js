@@ -1,0 +1,1767 @@
+import { View, div } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import {
+  checking,
+  closeOverlay,
+  keys,
+  layout,
+  openOverlay,
+  props,
+  settings,
+  shared,
+  theme,
+  window,
+} from "herdr";
+import {
+  PROVIDER_KINDS,
+  PROVIDER_META,
+  bumpRevision,
+  defaultEndpoints,
+  loadConfig,
+  makeCustomEndpointId,
+  normalizeEndpointUrl,
+  saveConfig,
+} from "./config.js";
+import { pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
+
+const SIDEBAR_ID = "sidebar";
+const DEFAULT_SIDEBAR_WIDTH = 268;
+const EXPANDED_THRESHOLD = 160;
+const DEFAULT_INTERVAL_MS = 3000;
+const ALT_INTERVAL_MS = 10000;
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function formatBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "–";
+  const gib = bytes / (1024 ** 3);
+  if (gib >= 10) return `${gib.toFixed(1)}G`;
+  if (gib >= 1) return `${gib.toFixed(1)}G`;
+  const mib = bytes / (1024 ** 2);
+  if (mib >= 1) return `${Math.round(mib)}M`;
+  return `${Math.round(bytes / 1024)}K`;
+}
+
+function formatContext(ctx) {
+  if (typeof ctx !== "number" || !Number.isFinite(ctx) || ctx <= 0) return null;
+  if (ctx >= 1024 && ctx % 1024 === 0) return `${ctx / 1024}K ctx`;
+  if (ctx >= 1000) return `${(ctx / 1000).toFixed(ctx >= 10000 ? 0 : 1)}K ctx`;
+  return `${ctx} ctx`;
+}
+
+function formatRemaining(iso) {
+  if (!iso) return null;
+  const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms)) return null;
+  if (ms <= 0) return "expiring";
+  const sec = Math.ceil(ms / 1000);
+  if (sec < 60) return `${sec}s left`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m left`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m left`;
+}
+
+function formatShortcutHint(raw, mac) {
+  if (!raw) return "";
+  const stroke = String(raw).trim().split(/\s+/)[0];
+  if (!stroke) return "";
+  const parts = stroke.split("-");
+  const mods = [];
+  let key = "";
+  const map = mac
+    ? { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘", super: "⌘", win: "⌘" }
+    : { ctrl: "Ctrl+", alt: "Alt+", shift: "Shift+", cmd: "Cmd+", super: "Super+", win: "Win+" };
+  for (let i = 0; i < parts.length; i++) {
+    const low = parts[i].toLowerCase();
+    if (i < parts.length - 1 && map[low]) {
+      mods.push(map[low]);
+    } else {
+      key = parts[i].toUpperCase();
+    }
+  }
+  return `${mods.join("")}${key}`;
+}
+
+function badgeColor(t, kind) {
+  if (kind === "ollama") return t.ansi4 ?? t.accent ?? t.foreground;
+  if (kind === "lmstudio") return t.ansi5 ?? t.accent ?? t.foreground;
+  if (kind === "llamacpp") return t.ansi3 ?? t.done ?? t.foreground;
+  return t.ansi6 ?? t.ansi2 ?? t.foreground;
+}
+
+export default class LLMon extends View {
+  init(_props, cx) {
+    this.config = { version: 1, endpoints: defaultEndpoints() };
+    this.poll = {
+      statuses: [],
+      models: [],
+      totalSizeBytes: 0,
+      onlineCount: 0,
+      enabledCount: this.config.endpoints.filter((e) => e.enabled).length,
+      sampledAt: 0,
+    };
+    this.busy = false;
+    this.unloadingKeys = new Set();
+    this.unloadAllBusy = false;
+    this.confirmUnloadAllUntil = 0;
+    this.paused = false;
+    this.sleeping = false;
+    this.intervalMs = DEFAULT_INTERVAL_MS;
+    this.lastFetchAt = 0;
+    this.lastRevision = 0;
+    this.measuredWidth = null;
+    this.detailWidth = 540;
+    this.activeTab = "models";
+    this.feedback = null;
+    this.feedbackUntil = 0;
+
+    // Endpoint editor state (detail window only)
+    this.editingEndpointId = null; // null = closed, "__new__" = creating, else endpoint.id
+    this.formKind = "ollama";
+    this.formName = "";
+    this.formUrl = "";
+    this.formToken = "";
+    this.showToken = false;
+    this.formError = null;
+    this.focusedInput = null;
+    this.testingEndpointId = null;
+    this.testResultById = {};
+    this.confirmResetUntil = 0;
+
+    const p = props();
+    const isDetail = Boolean(p?.detail || p?.overlay);
+    if (p?.initialTab === "endpoints" || p?.initialTab === "models") {
+      this.activeTab = p.initialTab;
+    }
+
+    if (!checking() && !isDetail) {
+      try {
+        const savedInterval = Number(localStorage.getItem("llmon.intervalMs"));
+        if (savedInterval === DEFAULT_INTERVAL_MS || savedInterval === ALT_INTERVAL_MS) {
+          this.intervalMs = savedInterval;
+        }
+        if (localStorage.getItem("llmon.paused") === "true") {
+          this.paused = true;
+        }
+      } catch {}
+    }
+
+    if (p?.snapshot) {
+      const snap = p.snapshot;
+      if (snap.config) this.config = snap.config;
+      if (snap.poll) {
+        this.poll = snap.poll;
+        this.lastFetchAt = snap.poll.sampledAt || Date.now();
+      }
+      if (snap.intervalMs === DEFAULT_INTERVAL_MS || snap.intervalMs === ALT_INTERVAL_MS) {
+        this.intervalMs = snap.intervalMs;
+      }
+      if (typeof snap.paused === "boolean") this.paused = snap.paused;
+    }
+
+    if (isDetail) {
+      this.nameInput = InputState.new({ placeholder: "Display name (e.g. Local MLX)" });
+      this.nameInput.on("change", (_e, cx) => {
+        this.formName = this.nameInput.value();
+        cx.notify();
+      });
+      this.nameInput.on("focus", (_e, cx) => {
+        this.focusedInput = "name";
+        cx.notify();
+      });
+      this.nameInput.on("blur", (_e, cx) => {
+        if (this.focusedInput === "name") this.focusedInput = null;
+        cx.notify();
+      });
+
+      this.urlInput = InputState.new({ placeholder: "http://127.0.0.1:8000" });
+      this.urlInput.on("change", (_e, cx) => {
+        this.formUrl = this.urlInput.value();
+        this.formError = null;
+        cx.notify();
+      });
+      this.urlInput.on("submit", (_e, cx) => this.saveEndpointForm(cx));
+      this.urlInput.on("focus", (_e, cx) => {
+        this.focusedInput = "url";
+        cx.notify();
+      });
+      this.urlInput.on("blur", (_e, cx) => {
+        if (this.focusedInput === "url") this.focusedInput = null;
+        cx.notify();
+      });
+
+      this.tokenInput = InputState.new({ placeholder: "Optional Bearer token" });
+      this.tokenInput.set_masked(true);
+      this.tokenInput.on("change", (_e, cx) => {
+        this.formToken = this.tokenInput.value();
+        cx.notify();
+      });
+      this.tokenInput.on("submit", (_e, cx) => this.saveEndpointForm(cx));
+      this.tokenInput.on("focus", (_e, cx) => {
+        this.focusedInput = "token";
+        cx.notify();
+      });
+      this.tokenInput.on("blur", (_e, cx) => {
+        if (this.focusedInput === "token") this.focusedInput = null;
+        cx.notify();
+      });
+    }
+
+    if (checking()) return;
+
+    this.lastRevision = Number(shared("llmon.revision") ?? 0);
+    this.bootstrap(cx);
+    cx.timer.every(1000, (cx) => this.tick(cx));
+  }
+
+  async close() {
+    for (const inp of [this.nameInput, this.urlInput, this.tokenInput]) {
+      try {
+        inp?.release();
+      } catch {}
+    }
+  }
+
+  bootstrap(cx) {
+    cx.spawn(async (cx) => {
+      this.config = await loadConfig();
+      if (!this.paused || this.isDetail()) {
+        await this.runPoll(cx);
+      } else {
+        cx.notify();
+      }
+    });
+  }
+
+  isDetail() {
+    const p = props();
+    return Boolean(p?.detail || p?.overlay);
+  }
+
+  isHiddenInLayout() {
+    const root = layout();
+    return Boolean(findNode(root, "llmon")?.hidden || findNode(root, SIDEBAR_ID)?.hidden);
+  }
+
+  setFeedback(cx, level, text, durationMs = 3500) {
+    const until = Date.now() + durationMs;
+    this.feedback = { level, text };
+    this.feedbackUntil = until;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await cx.sleep(durationMs + 50);
+      if (this.feedbackUntil === until) {
+        this.feedback = null;
+        cx.notify();
+      }
+    });
+  }
+
+  async runPoll(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.notify();
+    try {
+      const result = await pollAllEndpoints(this.config.endpoints, {
+        timeoutMs: 2500,
+        sleepFn: (ms) => cx.sleep(ms),
+      });
+      this.poll = result;
+      this.lastFetchAt = Date.now();
+    } finally {
+      this.busy = false;
+      cx.notify();
+    }
+  }
+
+  refreshNow(cx) {
+    if (this.busy) return;
+    cx.spawn(async (cx) => {
+      this.config = await loadConfig();
+      await this.runPoll(cx);
+    });
+  }
+
+  tick(cx) {
+    const rev = Number(shared("llmon.revision") ?? 0);
+    if (rev !== this.lastRevision) {
+      this.lastRevision = rev;
+      this.refreshNow(cx);
+      return;
+    }
+
+    if (this.paused || this.busy) return;
+    const win = window();
+    if ((win && !win.visible) || (!this.isDetail() && this.isHiddenInLayout())) {
+      this.sleeping = true;
+      return;
+    }
+    if (Date.now() - this.lastFetchAt < this.intervalMs) return;
+    cx.spawn(async (cx) => {
+      await this.runPoll(cx);
+    });
+  }
+
+  cycleInterval(cx) {
+    if (!this.paused && this.intervalMs === DEFAULT_INTERVAL_MS) {
+      this.intervalMs = ALT_INTERVAL_MS;
+    } else if (!this.paused && this.intervalMs === ALT_INTERVAL_MS) {
+      this.paused = true;
+    } else {
+      this.paused = false;
+      this.intervalMs = DEFAULT_INTERVAL_MS;
+      this.lastFetchAt = 0;
+      this.refreshNow(cx);
+    }
+    if (!checking() && !this.isDetail()) {
+      try {
+        localStorage.setItem("llmon.intervalMs", String(this.intervalMs));
+        localStorage.setItem("llmon.paused", String(this.paused));
+      } catch {}
+    }
+    cx.notify();
+  }
+
+  intervalLabel() {
+    if (this.paused) return "⏸";
+    return `${Math.round(this.intervalMs / 1000)}s`;
+  }
+
+  openDetail(initialTab = "models") {
+    openOverlay({
+      mod: "llmon",
+      kind: "window",
+      key: "llmon-detail",
+      width: 540,
+      height: 600,
+      props: {
+        detail: true,
+        initialTab,
+        snapshot: {
+          config: this.config,
+          poll: this.poll,
+          intervalMs: this.intervalMs,
+          paused: this.paused,
+        },
+      },
+    });
+  }
+
+  toggleShortcutHint() {
+    const binding = keys().find((k) => k.action === "layout.toggle:llmon")?.keys;
+    return formatShortcutHint(binding, window()?.platform === "macos");
+  }
+
+  onUnloadOne(cx, model) {
+    if (!model?.unloadable || this.unloadingKeys.has(model.key)) return;
+    const endpoint = this.config.endpoints.find((e) => e.id === model.endpointId);
+    if (!endpoint) return;
+
+    this.unloadingKeys.add(model.key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await unloadModel(model, endpoint, {
+          timeoutMs: 6000,
+          sleepFn: (ms) => cx.sleep(ms),
+        });
+        bumpRevision();
+        this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+        await this.runPoll(cx);
+        this.setFeedback(cx, "success", `Unloaded ${model.displayName}`);
+      } catch (err) {
+        this.setFeedback(
+          cx,
+          "error",
+          `Unload failed (${model.displayName}): ${String(err?.message ?? err)}`
+        );
+      } finally {
+        this.unloadingKeys.delete(model.key);
+        cx.notify();
+      }
+    });
+  }
+
+  onUnloadAll(cx) {
+    if (this.unloadAllBusy) return;
+    const targets = this.poll.models.filter((m) => m.unloadable);
+    if (!targets.length) return;
+
+    const now = Date.now();
+    if (targets.length >= 2 && now >= this.confirmUnloadAllUntil) {
+      const until = now + 3200;
+      this.confirmUnloadAllUntil = until;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        await cx.sleep(3250);
+        if (this.confirmUnloadAllUntil === until) cx.notify();
+      });
+      return;
+    }
+
+    this.confirmUnloadAllUntil = 0;
+    this.unloadAllBusy = true;
+    for (const m of targets) this.unloadingKeys.add(m.key);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      let okCount = 0;
+      let failCount = 0;
+      let lastError = "";
+      try {
+        for (const m of targets) {
+          const ep = this.config.endpoints.find((e) => e.id === m.endpointId);
+          if (!ep) continue;
+          try {
+            await unloadModel(m, ep, {
+              timeoutMs: 6000,
+              sleepFn: (ms) => cx.sleep(ms),
+            });
+            okCount++;
+          } catch (err) {
+            failCount++;
+            lastError = String(err?.message ?? err);
+          } finally {
+            this.unloadingKeys.delete(m.key);
+          }
+        }
+        bumpRevision();
+        this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+        await this.runPoll(cx);
+        if (failCount === 0) {
+          this.setFeedback(cx, "success", `Unloaded ${okCount} model(s)`);
+        } else {
+          this.setFeedback(
+            cx,
+            "warning",
+            `Unloaded ${okCount}, ${failCount} failed (${lastError})`
+          );
+        }
+      } finally {
+        this.unloadAllBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  startNewEndpoint(cx) {
+    this.editingEndpointId = "__new__";
+    this.formKind = "openai";
+    this.formName = "Custom LLM";
+    this.formUrl = PROVIDER_META.openai.defaultUrl;
+    this.formToken = "";
+    this.showToken = false;
+    this.formError = null;
+    this.nameInput?.set_value(this.formName);
+    this.urlInput?.set_value(this.formUrl);
+    this.tokenInput?.set_value("");
+    this.tokenInput?.set_masked(true);
+    cx.notify();
+  }
+
+  startEditEndpoint(cx, ep) {
+    this.editingEndpointId = ep.id;
+    this.formKind = ep.kind;
+    this.formName = ep.name;
+    this.formUrl = ep.url;
+    this.formToken = ep.token ?? "";
+    this.showToken = false;
+    this.formError = null;
+    this.nameInput?.set_value(this.formName);
+    this.urlInput?.set_value(this.formUrl);
+    this.tokenInput?.set_value(this.formToken);
+    this.tokenInput?.set_masked(true);
+    cx.notify();
+  }
+
+  cancelEndpointForm(cx) {
+    this.editingEndpointId = null;
+    this.formError = null;
+    this.tokenInput?.blur();
+    this.urlInput?.blur();
+    this.nameInput?.blur();
+    cx.notify();
+  }
+
+  selectFormKind(cx, kind) {
+    const prevMeta = PROVIDER_META[this.formKind];
+    const nextMeta = PROVIDER_META[kind];
+    this.formKind = kind;
+    if (this.editingEndpointId === "__new__") {
+      if (!this.formUrl || this.formUrl === prevMeta?.defaultUrl) {
+        this.formUrl = nextMeta.defaultUrl;
+        this.urlInput?.set_value(this.formUrl);
+      }
+      if (!this.formName || this.formName === "Custom LLM" || this.formName === prevMeta?.label) {
+        this.formName = nextMeta.label;
+        this.nameInput?.set_value(this.formName);
+      }
+    }
+    cx.notify();
+  }
+
+  saveEndpointForm(cx) {
+    let normalizedUrl;
+    try {
+      normalizedUrl = normalizeEndpointUrl(this.formUrl);
+    } catch (err) {
+      this.formError = String(err?.message ?? err);
+      cx.notify();
+      return;
+    }
+
+    const meta = PROVIDER_META[this.formKind] ?? PROVIDER_META.openai;
+    const cleanName = String(this.formName ?? "").trim() || meta.label;
+    const cleanToken = String(this.formToken ?? "").trim();
+
+    const nextEndpoints = this.config.endpoints.slice();
+    if (this.editingEndpointId === "__new__") {
+      nextEndpoints.push({
+        id: makeCustomEndpointId(cleanName, nextEndpoints),
+        name: cleanName,
+        kind: this.formKind,
+        url: normalizedUrl,
+        token: cleanToken,
+        enabled: true,
+        builtin: false,
+      });
+    } else {
+      const idx = nextEndpoints.findIndex((e) => e.id === this.editingEndpointId);
+      if (idx !== -1) {
+        nextEndpoints[idx] = {
+          ...nextEndpoints[idx],
+          name: cleanName,
+          kind: this.formKind,
+          url: normalizedUrl,
+          token: cleanToken,
+        };
+      }
+    }
+
+    cx.spawn(async (cx) => {
+      this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      this.editingEndpointId = null;
+      this.formError = null;
+      await this.runPoll(cx);
+      this.setFeedback(cx, "success", `Saved endpoint "${cleanName}"`);
+    });
+  }
+
+  toggleEndpointEnabled(cx, ep) {
+    const nextEndpoints = this.config.endpoints.map((item) =>
+      item.id === ep.id ? { ...item, enabled: !item.enabled } : item
+    );
+    cx.spawn(async (cx) => {
+      this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      await this.runPoll(cx);
+    });
+  }
+
+  deleteCustomEndpoint(cx, ep) {
+    if (ep.builtin) return;
+    const nextEndpoints = this.config.endpoints.filter((item) => item.id !== ep.id);
+    if (this.editingEndpointId === ep.id) this.editingEndpointId = null;
+    cx.spawn(async (cx) => {
+      this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      await this.runPoll(cx);
+      this.setFeedback(cx, "info", `Removed "${ep.name}"`);
+    });
+  }
+
+  testSingleEndpoint(cx, ep) {
+    if (this.testingEndpointId) return;
+    this.testingEndpointId = ep.id;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await pollEndpoint(ep, {
+          timeoutMs: 2500,
+          sleepFn: (ms) => cx.sleep(ms),
+        });
+        this.testResultById[ep.id] = res.online
+          ? {
+              ok: true,
+              text: `Online (${res.latencyMs}ms) · ${res.models.length} loaded`,
+            }
+          : {
+              ok: false,
+              text: `Offline: ${res.error || "unreachable"}`,
+            };
+      } finally {
+        this.testingEndpointId = null;
+        cx.notify();
+      }
+    });
+  }
+
+  resetDefaultEndpoints(cx) {
+    const now = Date.now();
+    if (now >= this.confirmResetUntil) {
+      const until = now + 3200;
+      this.confirmResetUntil = until;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        await cx.sleep(3250);
+        if (this.confirmResetUntil === until) cx.notify();
+      });
+      return;
+    }
+    this.confirmResetUntil = 0;
+    this.editingEndpointId = null;
+    cx.spawn(async (cx) => {
+      this.config = await saveConfig({ version: 1, endpoints: defaultEndpoints() });
+      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      this.testResultById = {};
+      await this.runPoll(cx);
+      this.setFeedback(cx, "info", "Reset endpoints to defaults");
+    });
+  }
+
+  actionButton(t, id, label, tip, onClick, opts = {}) {
+    return h_flex()
+      .id(id)
+      .h(opts.h ?? 20)
+      .px(opts.px ?? 6)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .text_size(opts.textSize ?? 11)
+      .when(Boolean(opts.bg), (el) => el.bg(opts.bg))
+      .text_color(opts.color ?? t.dim)
+      .hover((s) => s.bg(opts.hoverBg ?? t.hover).text_color(opts.hoverColor ?? t.foreground))
+      .cursor_pointer()
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(onClick)
+      .child(label);
+  }
+
+  summaryBadgeText() {
+    const count = this.poll.models.length;
+    if (this.paused) return count > 0 ? `${count} · paused` : "paused";
+    if (count > 0) {
+      const mem = formatBytes(this.poll.totalSizeBytes);
+      return mem !== "–" ? `${count} · ${mem}` : `${count} loaded`;
+    }
+    if (this.poll.onlineCount > 0) return "idle";
+    if (this.poll.sampledAt === 0) return "…";
+    return "offline";
+  }
+
+  renderRail(t) {
+    const count = this.poll.models.length;
+    const mem = count > 0 ? formatBytes(this.poll.totalSizeBytes) : null;
+    const sub = count > 0 ? (mem !== "–" ? mem : "loaded") : this.poll.onlineCount > 0 ? "idle" : "off";
+    const names = this.poll.models.map((m) => `${m.badge} ${m.displayName}`).join(" · ");
+    const tip = count > 0 ? `LLMon (${count}): ${names}` : `LLMon · ${sub}`;
+
+    return v_flex()
+      .id("llmon-root")
+      .size_full()
+      .py(6)
+      .px(4)
+      .items_center()
+      .justify_center()
+      .gap(3)
+      .cursor_pointer()
+      .tooltip(tip)
+      .on_size_change((size, cx) => {
+        const zoom = settings().zoom || 1;
+        const w = Math.round(size.width / zoom);
+        if (w > 0 && Math.abs(w - (this.measuredWidth ?? 0)) >= 2) {
+          this.measuredWidth = w;
+          cx.notify();
+        }
+      })
+      .on_click(() => this.openDetail("models"))
+      .hover((s) => s.bg(t.hover))
+      .child(div().text_size(10).font_semibold().text_color(t.dim).child("LLM"))
+      .child(
+        div()
+          .text_size(12)
+          .font_semibold()
+          .text_color(count > 0 ? (t.ansi2 ?? t.accent ?? t.foreground) : t.dim)
+          .child(String(count))
+      )
+      .child(div().text_size(10).text_color(t.dim).child(sub));
+  }
+
+  renderSidebarModelRow(t, m, compact) {
+    const unloading = this.unloadingKeys.has(m.key);
+    const memBytes = m.vramBytes ?? m.sizeBytes;
+    const memText = formatBytes(memBytes);
+    const badgeBg = t.surface ?? t.hover;
+    const bColor = badgeColor(t, m.kind);
+
+    const tipParts = [`${m.endpointName} (${m.endpointUrl})`, `ID: ${m.modelId}`];
+    if (m.vramBytes) tipParts.push(`VRAM: ${formatBytes(m.vramBytes)}`);
+    if (m.sizeBytes && m.sizeBytes !== m.vramBytes) tipParts.push(`Size: ${formatBytes(m.sizeBytes)}`);
+    if (m.gpuPct !== null) tipParts.push(`GPU: ${m.gpuPct}%`);
+    if (m.quant) tipParts.push(m.quant);
+    if (m.params) tipParts.push(m.params);
+    const ctxText = formatContext(m.contextLength);
+    if (ctxText) tipParts.push(ctxText);
+    const ttl = formatRemaining(m.expiresAt);
+    if (ttl) tipParts.push(ttl);
+    tipParts.push(m.unloadHint);
+
+    return h_flex()
+      .id(`llmon-row-${m.key}`)
+      .h(25)
+      .px(6)
+      .gap(6)
+      .items_center()
+      .rounded(6)
+      .hover((s) => s.bg(t.hover))
+      .tooltip(tipParts.join(" · "))
+      .child(
+        h_flex()
+          .flex_none()
+          .px(4)
+          .h(16)
+          .items_center()
+          .justify_center()
+          .rounded(4)
+          .bg(badgeBg)
+          .text_size(9.5)
+          .font_semibold()
+          .text_color(bColor)
+          .child(m.badge)
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(11.5)
+          .text_color(t.foreground)
+          .child(m.displayName)
+      )
+      .when(!compact && memText !== "–", (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .text_size(11)
+            .text_color(t.muted)
+            .child(memText)
+        )
+      )
+      .child(
+        m.unloadable
+          ? h_flex()
+              .id(`llmon-unload-${m.key}`)
+              .w(18)
+              .h(18)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .text_size(12)
+              .text_color(unloading ? t.accent : t.dim)
+              .hover((s) => s.bg(t.selected).text_color(t.ansi1 ?? t.blocked ?? t.foreground))
+              .cursor_pointer()
+              .tooltip(unloading ? "Unloading…" : m.unloadHint || `Unload ${m.displayName}`)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.onUnloadOne(cx, m))
+              .child(unloading ? "…" : "×")
+          : h_flex()
+              .w(18)
+              .h(18)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .text_size(11)
+              .text_color(t.dim)
+              .tooltip(m.unloadHint || "Unload not supported for this endpoint")
+              .child("–")
+      );
+  }
+
+  renderSidebar(t, width) {
+    const compact = width < 215;
+    const shortcutHint = this.toggleShortcutHint();
+    const onlineNames = this.poll.statuses.filter((s) => s.online).map((s) => s.name);
+    const unloadableCount = this.poll.models.filter((m) => m.unloadable).length;
+    const confirmingAll = Date.now() < this.confirmUnloadAllUntil;
+
+    const headerTip = [
+      shortcutHint ? `LLMon · Toggle with ${shortcutHint}` : "LLMon",
+      onlineNames.length ? `Online: ${onlineNames.join(", ")}` : "No servers online",
+    ].join(" · ");
+
+    const header = h_flex()
+      .h(30)
+      .flex_none()
+      .px(8)
+      .mx(8)
+      .mt(2)
+      .items_center()
+      .justify_between()
+      .text_size(11.5)
+      .font_medium()
+      .text_color(t.dim)
+      .child(
+        h_flex()
+          .id("llmon-title")
+          .gap(6)
+          .min_w(0)
+          .items_center()
+          .tooltip(headerTip)
+          .child("LLMon")
+          .child(
+            div()
+              .text_size(11)
+              .truncate()
+              .text_color(this.poll.models.length > 0 ? t.muted : t.dim)
+              .child(this.summaryBadgeText())
+          )
+      )
+      .child(
+        h_flex()
+          .gap(2)
+          .flex_none()
+          .items_center()
+          .when(unloadableCount >= 2, (el) =>
+            el.child(
+              this.actionButton(
+                t,
+                "llmon-clear-all",
+                this.unloadAllBusy ? "…" : confirmingAll ? "All?" : "Clear",
+                confirmingAll ? "Click again to unload all models" : "Unload all loaded models",
+                (_e, cx) => this.onUnloadAll(cx),
+                confirmingAll
+                  ? {
+                      bg: t.ansi1 ?? t.blocked,
+                      color: t.solid_foreground ?? t.foreground,
+                      hoverBg: t.ansi1 ?? t.blocked,
+                      hoverColor: t.solid_foreground ?? t.foreground,
+                    }
+                  : {}
+              )
+            )
+          )
+          .child(
+            this.actionButton(
+              t,
+              "llmon-refresh",
+              this.busy ? "·" : "↻",
+              "Refresh local models",
+              (_e, cx) => this.refreshNow(cx)
+            )
+          )
+          .child(
+            this.actionButton(
+              t,
+              "llmon-interval",
+              this.intervalLabel(),
+              this.paused
+                ? "Resume polling (3s)"
+                : `Polling every ${this.intervalMs / 1000}s (click to change)`,
+              (_e, cx) => this.cycleInterval(cx)
+            )
+          )
+          .child(
+            this.actionButton(
+              t,
+              "llmon-popout",
+              "↗",
+              "Open LLMon details & endpoint settings",
+              () => this.openDetail("models")
+            )
+          )
+      );
+
+    const bodyItems = [];
+    if (this.feedback && Date.now() < this.feedbackUntil) {
+      const fbColor =
+        this.feedback.level === "error"
+          ? (t.ansi1 ?? t.blocked)
+          : this.feedback.level === "warning"
+            ? (t.ansi3 ?? t.done)
+            : (t.ansi2 ?? t.accent);
+      bodyItems.push(
+        div()
+          .px(8)
+          .py(4)
+          .rounded(5)
+          .bg(t.surface ?? t.hover)
+          .text_size(11)
+          .text_color(fbColor)
+          .truncate()
+          .child(this.feedback.text)
+      );
+    }
+
+    if (this.poll.models.length > 0) {
+      for (const m of this.poll.models) {
+        bodyItems.push(this.renderSidebarModelRow(t, m, compact));
+      }
+    } else if (this.poll.onlineCount > 0) {
+      bodyItems.push(
+        v_flex()
+          .py(6)
+          .px(4)
+          .gap(3)
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(div().w(6).h(6).rounded(3).bg(t.ansi2 ?? t.accent))
+              .child(div().text_size(11.5).text_color(t.muted).child("No models loaded"))
+          )
+          .child(
+            div()
+              .pl(12)
+              .text_size(10.5)
+              .text_color(t.dim)
+              .truncate()
+              .child(`${onlineNames.join(" · ")} online`)
+          )
+      );
+    } else {
+      bodyItems.push(
+        v_flex()
+          .py(6)
+          .px(4)
+          .gap(6)
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(this.poll.sampledAt === 0 ? "Checking local servers…" : "No local LLM server running")
+          )
+          .child(
+            h_flex()
+              .id("llmon-open-endpoints")
+              .h(22)
+              .px(8)
+              .self_start()
+              .items_center()
+              .rounded(5)
+              .bg(t.hover)
+              .hover((s) => s.bg(t.selected))
+              .cursor_pointer()
+              .text_size(11)
+              .text_color(t.muted)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click(() => this.openDetail("endpoints"))
+              .child("Configure endpoints ↗")
+          )
+      );
+    }
+
+    return v_flex()
+      .id("llmon-root")
+      .size_full()
+      .min_h(0)
+      .on_size_change((size, cx) => {
+        const zoom = settings().zoom || 1;
+        const w = Math.round(size.width / zoom);
+        if (w > 0 && Math.abs(w - (this.measuredWidth ?? 0)) >= 2) {
+          this.measuredWidth = w;
+          cx.notify();
+        }
+      })
+      .child(header)
+      .child(
+        v_flex()
+          .id("llmon-body")
+          .flex_1()
+          .min_h(0)
+          .px(8)
+          .pb(8)
+          .gap(2)
+          .overflow_y_scrollbar()
+          .mode("hover")
+          .children(bodyItems)
+      );
+  }
+
+  renderDetailModelsTab(t) {
+    const unloadableCount = this.poll.models.filter((m) => m.unloadable).length;
+    const confirmingAll = Date.now() < this.confirmUnloadAllUntil;
+
+    const statusStrip = h_flex()
+      .gap(6)
+      .flex_wrap()
+      .items_center()
+      .children(
+        this.poll.statuses.length
+          ? this.poll.statuses.map((st) =>
+              h_flex()
+                .id(`llmon-st-${st.endpointId}`)
+                .px(8)
+                .py(4)
+                .gap(5)
+                .items_center()
+                .rounded(6)
+                .bg(t.surface ?? t.hover)
+                .tooltip(`${st.url}${st.online ? ` · ${st.latencyMs}ms` : ` · ${st.error}`}`)
+                .child(
+                  div()
+                    .w(6)
+                    .h(6)
+                    .rounded(3)
+                    .bg(st.online ? (t.ansi2 ?? t.accent) : t.dim)
+                )
+                .child(
+                  div()
+                    .text_size(11)
+                    .text_color(st.online ? t.foreground : t.dim)
+                    .child(st.name)
+                )
+                .when(st.online && st.models.length > 0, (el) =>
+                  el.child(
+                    div()
+                      .text_size(10.5)
+                      .font_semibold()
+                      .text_color(t.accent ?? t.foreground)
+                      .child(String(st.models.length))
+                  )
+                )
+            )
+          : [div().text_size(11).text_color(t.dim).child("No enabled endpoints")]
+      );
+
+    const toolbar = h_flex()
+      .items_center()
+      .justify_between()
+      .pt(2)
+      .child(
+        div()
+          .text_size(11.5)
+          .font_medium()
+          .text_color(t.dim)
+          .child(
+            this.poll.models.length
+              ? `Loaded Models (${this.poll.models.length}) · ${formatBytes(this.poll.totalSizeBytes)}`
+              : "Loaded Models (0)"
+          )
+      )
+      .when(unloadableCount >= 1, (el) =>
+        el.child(
+          h_flex()
+            .id("llmon-detail-unload-all")
+            .h(24)
+            .px(10)
+            .items_center()
+            .justify_center()
+            .rounded(6)
+            .bg(confirmingAll ? (t.ansi1 ?? t.blocked) : t.hover)
+            .hover((s) => s.bg(confirmingAll ? (t.ansi1 ?? t.blocked) : t.selected))
+            .cursor_pointer()
+            .text_size(11)
+            .font_medium()
+            .text_color(confirmingAll ? (t.solid_foreground ?? t.foreground) : t.foreground)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.onUnloadAll(cx))
+            .child(
+              this.unloadAllBusy
+                ? "Unloading…"
+                : confirmingAll
+                  ? "Confirm Unload All"
+                  : unloadableCount === 1
+                    ? "Unload"
+                    : "Unload All"
+            )
+        )
+      );
+
+    const cards = this.poll.models.length
+      ? this.poll.models.map((m) => {
+          const unloading = this.unloadingKeys.has(m.key);
+          const metaParts = [];
+          if (m.vramBytes) metaParts.push(`VRAM ${formatBytes(m.vramBytes)}`);
+          if (m.sizeBytes && m.sizeBytes !== m.vramBytes) metaParts.push(`Size ${formatBytes(m.sizeBytes)}`);
+          if (m.gpuPct !== null) metaParts.push(`GPU ${m.gpuPct}%`);
+          if (m.quant) metaParts.push(m.quant);
+          if (m.params) metaParts.push(m.params);
+          const ctxText = formatContext(m.contextLength);
+          if (ctxText) metaParts.push(ctxText);
+          if (m.modelType) metaParts.push(m.modelType);
+          const ttl = formatRemaining(m.expiresAt);
+          if (ttl) metaParts.push(ttl);
+          if (m.pid) metaParts.push(`PID ${m.pid}`);
+
+          const actionLabel = unloading
+            ? "Unloading…"
+            : m.unloadMethod === "process"
+              ? "Stop Server"
+              : "Unload";
+
+          return h_flex()
+            .id(`llmon-card-${m.key}`)
+            .p(10)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .rounded(8)
+            .bg(t.surface ?? t.hover)
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(4)
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .child(
+                      h_flex()
+                        .px(5)
+                        .h(17)
+                        .flex_none()
+                        .items_center()
+                        .rounded(4)
+                        .bg(t.hover)
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(badgeColor(t, m.kind))
+                        .child(m.badge)
+                    )
+                    .child(
+                      div()
+                        .text_size(12.5)
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .truncate()
+                        .child(m.displayName)
+                    )
+                    .child(
+                      div()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .truncate()
+                        .child(m.endpointName)
+                    )
+                )
+                .child(
+                  div()
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .truncate()
+                    .child(metaParts.length ? metaParts.join("  ·  ") : m.modelId)
+                )
+            )
+            .child(
+              m.unloadable
+                ? h_flex()
+                    .id(`llmon-detail-unload-${m.key}`)
+                    .h(26)
+                    .px(10)
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(6)
+                    .bg(t.hover)
+                    .hover((s) =>
+                      s
+                        .bg(t.ansi1 ?? t.blocked ?? t.selected)
+                        .text_color(t.solid_foreground ?? t.foreground)
+                    )
+                    .cursor_pointer()
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(t.foreground)
+                    .tooltip(m.unloadHint)
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                    .on_click((_e, cx) => this.onUnloadOne(cx, m))
+                    .child(actionLabel)
+                : div()
+                    .px(8)
+                    .text_size(11)
+                    .text_color(t.dim)
+                    .tooltip(m.unloadHint)
+                    .child("Read-only")
+            );
+        })
+      : [
+          v_flex()
+            .p(16)
+            .gap(6)
+            .items_center()
+            .rounded(8)
+            .bg(t.surface ?? t.hover)
+            .child(
+              div()
+                .text_size(12)
+                .font_medium()
+                .text_color(t.muted)
+                .child(
+                  this.poll.onlineCount > 0
+                    ? "Servers are online, with no models currently loaded in memory"
+                    : "No enabled local LLM servers responded"
+                )
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child("Switch to Endpoints to adjust ports, URLs, tokens, or add custom servers.")
+            ),
+        ];
+
+    return [statusStrip, toolbar, ...cards];
+  }
+
+  renderEndpointForm(t) {
+    const isNew = this.editingEndpointId === "__new__";
+    return v_flex()
+      .id("llmon-ep-form")
+      .p(12)
+      .gap(8)
+      .rounded(8)
+      .bg(t.surface ?? t.hover)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        div()
+          .text_size(12)
+          .font_semibold()
+          .text_color(t.foreground)
+          .child(isNew ? "Add Endpoint" : "Edit Endpoint")
+      )
+      .child(
+        h_flex()
+          .gap(4)
+          .flex_wrap()
+          .children(
+            PROVIDER_KINDS.map((kind) => {
+              const active = this.formKind === kind;
+              const meta = PROVIDER_META[kind];
+              return h_flex()
+                .id(`llmon-kind-${kind}`)
+                .h(24)
+                .px(8)
+                .items_center()
+                .rounded(5)
+                .bg(active ? t.selected : t.hover)
+                .hover((s) => s.bg(t.selected))
+                .cursor_pointer()
+                .text_size(11)
+                .font_medium()
+                .text_color(active ? t.foreground : t.muted)
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => this.selectFormKind(cx, kind))
+                .child(meta.label);
+            })
+          )
+      )
+      .child(
+        v_flex()
+          .gap(3)
+          .child(div().text_size(10.5).text_color(t.dim).child("Name"))
+          .child(
+            div()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                Input.new(this.nameInput)
+                  .h(28)
+                  .px(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.focusedInput === "name" ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(11.5)
+              )
+          )
+      )
+      .child(
+        v_flex()
+          .gap(3)
+          .child(div().text_size(10.5).text_color(t.dim).child("Base URL"))
+          .child(
+            div()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                Input.new(this.urlInput)
+                  .h(28)
+                  .px(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.focusedInput === "url" ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(11.5)
+              )
+          )
+      )
+      .child(
+        v_flex()
+          .gap(3)
+          .child(div().text_size(10.5).text_color(t.dim).child("Bearer Token (optional)"))
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                div()
+                  .flex_1()
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .child(
+                    Input.new(this.tokenInput)
+                      .h(28)
+                      .px(8)
+                      .rounded(6)
+                      .border_1()
+                      .border_color(this.focusedInput === "token" ? t.accent : t.input)
+                      .bg(t.background)
+                      .text_size(11.5)
+                  )
+              )
+              .child(
+                h_flex()
+                  .id("llmon-toggle-token")
+                  .h(28)
+                  .px(8)
+                  .items_center()
+                  .rounded(6)
+                  .bg(t.hover)
+                  .hover((s) => s.bg(t.selected))
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_click((_e, cx) => {
+                    this.showToken = !this.showToken;
+                    this.tokenInput?.set_masked(!this.showToken);
+                    cx.notify();
+                  })
+                  .child(this.showToken ? "Hide" : "Show")
+              )
+          )
+      )
+      .when(Boolean(this.formError), (el) =>
+        el.child(div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(this.formError))
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .justify_end()
+          .pt(2)
+          .child(
+            h_flex()
+              .id("llmon-form-cancel")
+              .h(26)
+              .px(10)
+              .items_center()
+              .rounded(6)
+              .bg(t.hover)
+              .hover((s) => s.bg(t.selected))
+              .cursor_pointer()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.cancelEndpointForm(cx))
+              .child("Cancel")
+          )
+          .child(
+            h_flex()
+              .id("llmon-form-save")
+              .h(26)
+              .px(12)
+              .items_center()
+              .rounded(6)
+              .bg(t.solid ?? t.accent)
+              .hover((s) => s.opacity(0.9))
+              .cursor_pointer()
+              .text_size(11.5)
+              .font_medium()
+              .text_color(t.solid_foreground ?? t.foreground)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.saveEndpointForm(cx))
+              .child("Save")
+          )
+      );
+  }
+
+  renderDetailEndpointsTab(t) {
+    const statusById = new Map(this.poll.statuses.map((s) => [s.endpointId, s]));
+    const confirmingReset = Date.now() < this.confirmResetUntil;
+
+    const topRow = h_flex()
+      .items_center()
+      .justify_between()
+      .child(
+        div()
+          .text_size(11.5)
+          .text_color(t.dim)
+          .child("Configure local or custom LLM server endpoints")
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .child(
+            h_flex()
+              .id("llmon-reset-defaults")
+              .h(24)
+              .px(8)
+              .items_center()
+              .rounded(6)
+              .bg(confirmingReset ? (t.ansi1 ?? t.blocked) : t.hover)
+              .hover((s) => s.bg(confirmingReset ? (t.ansi1 ?? t.blocked) : t.selected))
+              .cursor_pointer()
+              .text_size(11)
+              .text_color(confirmingReset ? (t.solid_foreground ?? t.foreground) : t.muted)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.resetDefaultEndpoints(cx))
+              .child(confirmingReset ? "Confirm Reset" : "Reset Defaults")
+          )
+          .child(
+            h_flex()
+              .id("llmon-add-endpoint")
+              .h(24)
+              .px(10)
+              .items_center()
+              .rounded(6)
+              .bg(t.solid ?? t.accent)
+              .hover((s) => s.opacity(0.9))
+              .cursor_pointer()
+              .text_size(11)
+              .font_medium()
+              .text_color(t.solid_foreground ?? t.foreground)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.startNewEndpoint(cx))
+              .child("+ Add Endpoint")
+          )
+      );
+
+    const items = [topRow];
+    if (this.editingEndpointId !== null) {
+      items.push(this.renderEndpointForm(t));
+    }
+
+    for (const ep of this.config.endpoints) {
+      const st = statusById.get(ep.id);
+      const testRes = this.testResultById[ep.id];
+      const testing = this.testingEndpointId === ep.id;
+      const meta = PROVIDER_META[ep.kind] ?? PROVIDER_META.openai;
+
+      items.push(
+        h_flex()
+          .id(`llmon-ep-${ep.id}`)
+          .p(10)
+          .gap(10)
+          .items_center()
+          .justify_between()
+          .rounded(8)
+          .bg(t.surface ?? t.hover)
+          .when(!ep.enabled, (el) => el.opacity(0.65))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(3)
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    div()
+                      .w(6)
+                      .h(6)
+                      .rounded(3)
+                      .bg(
+                        !ep.enabled
+                          ? t.dim
+                          : st?.online
+                            ? (t.ansi2 ?? t.accent)
+                            : (t.ansi1 ?? t.dim)
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .px(4)
+                      .h(16)
+                      .items_center()
+                      .rounded(4)
+                      .bg(t.hover)
+                      .text_size(9.5)
+                      .font_semibold()
+                      .text_color(badgeColor(t, ep.kind))
+                      .child(meta.badge)
+                  )
+                  .child(
+                    div()
+                      .text_size(12)
+                      .font_semibold()
+                      .text_color(t.foreground)
+                      .truncate()
+                      .child(ep.name)
+                  )
+                  .when(Boolean(ep.token), (el) =>
+                    el.child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.hover)
+                        .text_size(9.5)
+                        .text_color(t.muted)
+                        .child("Token")
+                    )
+                  )
+              )
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .truncate()
+                  .child(ep.url)
+              )
+              .when(Boolean(testRes || st), (el) => {
+                const msg = testRes
+                  ? testRes.text
+                  : !ep.enabled
+                    ? "Disabled"
+                    : st?.online
+                      ? `Online (${st.latencyMs}ms) · ${st.models.length} loaded`
+                      : `Offline (${st?.error || "unreachable"})`;
+                const color = testRes
+                  ? testRes.ok
+                    ? (t.ansi2 ?? t.accent)
+                    : (t.ansi1 ?? t.blocked)
+                  : st?.online
+                    ? (t.ansi2 ?? t.accent)
+                    : t.dim;
+                return el.child(div().text_size(10.5).text_color(color).truncate().child(msg));
+              })
+          )
+          .child(
+            h_flex()
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .child(
+                this.actionButton(
+                  t,
+                  `llmon-ep-toggle-${ep.id}`,
+                  ep.enabled ? "On" : "Off",
+                  ep.enabled ? "Disable endpoint" : "Enable endpoint",
+                  (_e, cx) => this.toggleEndpointEnabled(cx, ep),
+                  {
+                    h: 24,
+                    px: 8,
+                    bg: ep.enabled ? t.selected : t.hover,
+                    color: ep.enabled ? t.foreground : t.dim,
+                  }
+                )
+              )
+              .child(
+                this.actionButton(
+                  t,
+                  `llmon-ep-test-${ep.id}`,
+                  testing ? "…" : "Test",
+                  "Test connection",
+                  (_e, cx) => this.testSingleEndpoint(cx, ep),
+                  { h: 24, px: 8, bg: t.hover, color: t.muted }
+                )
+              )
+              .child(
+                this.actionButton(
+                  t,
+                  `llmon-ep-edit-${ep.id}`,
+                  "Edit",
+                  "Edit endpoint",
+                  (_e, cx) => this.startEditEndpoint(cx, ep),
+                  { h: 24, px: 8, bg: t.hover, color: t.muted }
+                )
+              )
+              .when(!ep.builtin, (el) =>
+                el.child(
+                  this.actionButton(
+                    t,
+                    `llmon-ep-del-${ep.id}`,
+                    "×",
+                    "Delete custom endpoint",
+                    (_e, cx) => this.deleteCustomEndpoint(cx, ep),
+                    { h: 24, px: 7, bg: t.hover, color: t.dim, hoverColor: t.ansi1 ?? t.blocked }
+                  )
+                )
+              )
+          )
+      );
+    }
+
+    return items;
+  }
+
+  renderDetail(t, overlayId) {
+    const topBar = h_flex()
+      .h(36)
+      .flex_none()
+      .px(12)
+      .items_center()
+      .justify_between()
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("LLMon"))
+          .child(div().text_size(11).text_color(t.dim).child(this.summaryBadgeText()))
+      )
+      .child(
+        h_flex()
+          .gap(4)
+          .items_center()
+          .child(
+            this.actionButton(
+              t,
+              "llmon-detail-refresh",
+              this.busy ? "·" : "↻",
+              "Refresh now",
+              (_e, cx) => this.refreshNow(cx)
+            )
+          )
+          .child(
+            this.actionButton(
+              t,
+              "llmon-detail-interval",
+              this.intervalLabel(),
+              "Cycle polling interval / pause",
+              (_e, cx) => this.cycleInterval(cx)
+            )
+          )
+          .when(Boolean(overlayId), (el) =>
+            el.child(
+              this.actionButton(t, "llmon-detail-close", "×", "Close", () => closeOverlay(overlayId))
+            )
+          )
+      );
+
+    const tabs = h_flex()
+      .px(12)
+      .pt(8)
+      .pb(4)
+      .gap(6)
+      .flex_none()
+      .child(
+        h_flex()
+          .id("llmon-tab-models")
+          .h(26)
+          .px(10)
+          .items_center()
+          .rounded(6)
+          .bg(this.activeTab === "models" ? t.selected : t.hover)
+          .hover((s) => s.bg(t.selected))
+          .cursor_pointer()
+          .text_size(11.5)
+          .font_medium()
+          .text_color(this.activeTab === "models" ? t.foreground : t.dim)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            this.activeTab = "models";
+            cx.notify();
+          })
+          .child(`Models (${this.poll.models.length})`)
+      )
+      .child(
+        h_flex()
+          .id("llmon-tab-endpoints")
+          .h(26)
+          .px(10)
+          .items_center()
+          .rounded(6)
+          .bg(this.activeTab === "endpoints" ? t.selected : t.hover)
+          .hover((s) => s.bg(t.selected))
+          .cursor_pointer()
+          .text_size(11.5)
+          .font_medium()
+          .text_color(this.activeTab === "endpoints" ? t.foreground : t.dim)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            this.activeTab = "endpoints";
+            cx.notify();
+          })
+          .child(`Endpoints (${this.poll.onlineCount}/${this.poll.enabledCount})`)
+      );
+
+    const body = [];
+    if (this.feedback && Date.now() < this.feedbackUntil) {
+      const fbColor =
+        this.feedback.level === "error"
+          ? (t.ansi1 ?? t.blocked)
+          : this.feedback.level === "warning"
+            ? (t.ansi3 ?? t.done)
+            : (t.ansi2 ?? t.accent);
+      body.push(
+        div()
+          .px(10)
+          .py(6)
+          .rounded(6)
+          .bg(t.surface ?? t.hover)
+          .text_size(11.5)
+          .text_color(fbColor)
+          .child(this.feedback.text)
+      );
+    }
+
+    if (this.activeTab === "endpoints") {
+      body.push(...this.renderDetailEndpointsTab(t));
+    } else {
+      body.push(...this.renderDetailModelsTab(t));
+    }
+
+    return v_flex()
+      .id("llmon-detail-root")
+      .size_full()
+      .bg(t.popover ?? t.chrome ?? t.surface)
+      .on_size_change((size, cx) => {
+        const zoom = settings().zoom || 1;
+        const w = Math.round(size.width / zoom);
+        if (w > 0 && Math.abs(w - this.detailWidth) >= 2) {
+          this.detailWidth = w;
+          cx.notify();
+        }
+      })
+      .child(topBar)
+      .child(tabs)
+      .child(
+        v_flex()
+          .id("llmon-detail-body")
+          .flex_1()
+          .min_h(0)
+          .p(12)
+          .gap(8)
+          .overflow_y_scrollbar()
+          .mode("hover")
+          .children(body)
+      );
+  }
+
+  render() {
+    const t = theme();
+    const p = props();
+    const win = window();
+    if (this.sleeping && (!win || win.visible) && (this.isDetail() || !this.isHiddenInLayout())) {
+      this.sleeping = false;
+      this.lastFetchAt = 0;
+    }
+
+    if (p?.detail || p?.overlay) {
+      return this.renderDetail(t, p?.overlay ?? null);
+    }
+
+    const sidebarNode = findNode(layout(), SIDEBAR_ID);
+    const layoutWidth = sidebarNode?.size?.px;
+    const width =
+      this.measuredWidth ?? (typeof layoutWidth === "number" ? layoutWidth : DEFAULT_SIDEBAR_WIDTH);
+    if (width < EXPANDED_THRESHOLD) {
+      return this.renderRail(t);
+    }
+    return this.renderSidebar(t, width);
+  }
+}

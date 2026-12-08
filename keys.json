@@ -1,0 +1,5 @@
+{
+  "global": {
+    "cmd-shift-o": "layout.toggle:llmon"
+  }
+}
