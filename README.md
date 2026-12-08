@@ -2,7 +2,9 @@
 
 Local LLM model monitor & unload sidebar mod for [Herdr](https://herdr.dev).
 
-Displays currently loaded local LLM models (from **Ollama**, **LM Studio**, **llama.cpp**, **MLX / vLLM / OpenAI-compatible** servers, plus any custom endpoints) in the Herdr sidebar right below **Agents**, with one-click individual/batch **Unload** and a floating **Details & Endpoints** window (`↗`).
+Displays currently loaded local LLM models (from **Ollama**, **LM Studio**, **LM Studio Bionic**, **llama.cpp**, **MLX / vLLM / OpenAI-compatible** servers, plus any custom endpoints) in the Herdr sidebar right below **Agents**, with one-click individual/batch **Unload** and a floating **Details & Endpoints** window (`↗`).
+
+![LLMon](preview.png)
 
 ## Supported Backends
 
@@ -12,7 +14,7 @@ Displays currently loaded local LLM models (from **Ollama**, **LM Studio**, **ll
 | **LM Studio** | `http://127.0.0.1:1234` | `GET /api/v1/models` (`loaded_instances`), `/api/v0/models` & `/v1/models` fallback | `POST /api/v1/models/unload` (`instance_id`), `lms unload` fallback |
 | **LM Studio Bionic** | `http://127.0.0.1:1235` | `GET /api/v1/models` (`loaded_instances`), `/api/v0/models` & `/v1/models` fallback | `POST /api/v1/models/unload` (`instance_id`), `lms unload` fallback |
 | **llama.cpp** | `http://127.0.0.1:8080` | `GET /models` (router status) or `/v1/models` | `POST /models/unload`, or verified local `llama-server` `SIGTERM` |
-| **MLX / vLLM / OpenAI** | `http://127.0.0.1:8000` | `GET /v1/models` + local port process check (`lsof`/`ps`) | `POST /models/unload`, or verified local LLM server `SIGTERM` |
+| **MLX / vLLM / OpenAI** | `http://127.0.0.1:8000` | `GET /v1/models` + local port process check (`lsof`/`ps`) | `POST /models/unload` (optional `API Unload` toggle), or 2-click verified local LLM server `SIGTERM` |
 
 Custom endpoints (different ports, LAN hosts, Bearer tokens) can be added, edited, toggled, and tested directly in the floating **Endpoints** tab (`↗`).
 
@@ -38,9 +40,9 @@ Ask your agent inside Herdr:
        "mod": "llmon"
      },
      "size": {
-       "px": 164
+       "px": 120
      },
-     "min": 76,
+     "min": 68,
      "max": 360
    }
    ```
@@ -55,12 +57,12 @@ Ask your agent inside Herdr:
 
 ## Features
 
-- **Sidebar widget under `Agents`:** Shows provider badge (`OL`, `LM`, `LC`, `MLX`, `vLLM`, `OA`), model name, VRAM/memory size, and one-click `×` unload button (`Clear` for unloading all when 2+ models are loaded).
+- **Sidebar widget under `Agents`:** Shows provider badge (`OL`, `LM`, `LMB`, `LC`, `MLX`, `vLLM`, `OA`), model name, VRAM/memory size (color-emphasized at 14G+ / 24G+), one-click API unload (`×`), 2-click confirmation for local server process stops (`×` → `Stop?`), and `Clear` for unloading all when 2+ models are loaded.
 - **Collapsed rail mode (`< 160px` wide):** Compact loaded count + total VRAM indicator; clicking opens the detail window.
 - **Polling & auto-pause:** Cycles `3s` → `10s` → `⏸` (persisted via `localStorage`) and automatically pauses when the Herdr window or panel is hidden.
-- **Floating Details & Endpoints window (`↗`):**
-  - **Models tab:** Server status strip, loaded model cards (VRAM, GPU%, quantization, parameters, context length, TTL/PID), and individual or batch unload.
-  - **Endpoints tab:** Toggle built-in servers on/off, customize ports/URLs/Bearer tokens, test connectivity, or add custom local/remote endpoints.
+- **Floating Details & Endpoints window (`↗`, `Esc` to close):**
+  - **Models tab:** Server status strip, loaded model cards (VRAM, GPU%, quantization, parameters, context length, TTL/pinned status/PID), `Copy ID` button, and individual or batch unload.
+  - **Endpoints tab:** Toggle built-in servers on/off, customize ports/URLs/Bearer tokens, enable `POST /models/unload` for compatible OpenAI endpoints, test connectivity, or add custom local/remote endpoints.
 - **Config persistence:** Saved cleanly at `~/.config/herdr-app/data/llmon/config.json` and synchronized live between sidebar and detail windows via `shared("llmon.revision")`.
 
 ## License

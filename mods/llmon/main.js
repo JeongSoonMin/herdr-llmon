@@ -22,7 +22,7 @@ import {
   normalizeEndpointUrl,
   saveConfig,
 } from "./config.js";
-import { pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
+import { formatRemaining, pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
 
 const SIDEBAR_ID = "sidebar";
 const DEFAULT_SIDEBAR_WIDTH = 268;
@@ -56,17 +56,11 @@ function formatContext(ctx) {
   return `${ctx} ctx`;
 }
 
-function formatRemaining(iso) {
-  if (!iso) return null;
-  const ms = Date.parse(iso) - Date.now();
-  if (!Number.isFinite(ms)) return null;
-  if (ms <= 0) return "expiring";
-  const sec = Math.ceil(ms / 1000);
-  if (sec < 60) return `${sec}s left`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m left`;
-  const hr = Math.floor(min / 60);
-  return `${hr}h ${min % 60}m left`;
+function sizeTone(t, bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return t.muted ?? t.dim;
+  if (bytes >= 24 * (1024 ** 3)) return t.ansi1 ?? t.blocked ?? t.muted;
+  if (bytes >= 14 * (1024 ** 3)) return t.ansi3 ?? t.done ?? t.muted;
+  return t.muted ?? t.dim;
 }
 
 function formatShortcutHint(raw, mac) {
@@ -110,8 +104,11 @@ export default class LLMon extends View {
     };
     this.busy = false;
     this.unloadingKeys = new Set();
+    this.confirmStopUntil = new Map();
     this.unloadAllBusy = false;
     this.confirmUnloadAllUntil = 0;
+    this.copiedModelKey = null;
+    this.copiedModelUntil = 0;
     this.paused = false;
     this.sleeping = false;
     this.intervalMs = DEFAULT_INTERVAL_MS;
@@ -129,6 +126,7 @@ export default class LLMon extends View {
     this.formName = "";
     this.formUrl = "";
     this.formToken = "";
+    this.formAllowApiUnload = false;
     this.showToken = false;
     this.formError = null;
     this.focusedInput = null;
@@ -168,6 +166,8 @@ export default class LLMon extends View {
     }
 
     if (isDetail) {
+      this.handle = cx.focus_handle();
+      this.handle.focus();
       this.nameInput = InputState.new({ placeholder: "Display name (e.g. Local MLX)" });
       this.nameInput.on("change", (_e, cx) => {
         this.formName = this.nameInput.value();
@@ -365,6 +365,24 @@ export default class LLMon extends View {
     const endpoint = this.config.endpoints.find((e) => e.id === model.endpointId);
     if (!endpoint) return;
 
+    if (model.unloadMethod === "process") {
+      const now = Date.now();
+      if (now >= (this.confirmStopUntil.get(model.key) ?? 0)) {
+        const until = now + 3200;
+        this.confirmStopUntil.set(model.key, until);
+        cx.notify();
+        cx.spawn(async (cx) => {
+          await cx.sleep(3250);
+          if (this.confirmStopUntil.get(model.key) === until) {
+            this.confirmStopUntil.delete(model.key);
+            cx.notify();
+          }
+        });
+        return;
+      }
+      this.confirmStopUntil.delete(model.key);
+    }
+
     this.unloadingKeys.add(model.key);
     cx.notify();
     cx.spawn(async (cx) => {
@@ -458,6 +476,7 @@ export default class LLMon extends View {
     this.formName = "Custom LLM";
     this.formUrl = PROVIDER_META.openai.defaultUrl;
     this.formToken = "";
+    this.formAllowApiUnload = false;
     this.showToken = false;
     this.formError = null;
     this.nameInput?.set_value(this.formName);
@@ -473,6 +492,7 @@ export default class LLMon extends View {
     this.formName = ep.name;
     this.formUrl = ep.url;
     this.formToken = ep.token ?? "";
+    this.formAllowApiUnload = Boolean(ep.allowApiUnload);
     this.showToken = false;
     this.formError = null;
     this.nameInput?.set_value(this.formName);
@@ -523,6 +543,7 @@ export default class LLMon extends View {
     const cleanToken = String(this.formToken ?? "").trim();
 
     const nextEndpoints = this.config.endpoints.slice();
+    const allowApiUnload = this.formKind === "openai" ? Boolean(this.formAllowApiUnload) : false;
     if (this.editingEndpointId === "__new__") {
       nextEndpoints.push({
         id: makeCustomEndpointId(cleanName, nextEndpoints),
@@ -530,6 +551,7 @@ export default class LLMon extends View {
         kind: this.formKind,
         url: normalizedUrl,
         token: cleanToken,
+        allowApiUnload,
         enabled: true,
         builtin: false,
       });
@@ -542,6 +564,7 @@ export default class LLMon extends View {
           kind: this.formKind,
           url: normalizedUrl,
           token: cleanToken,
+          allowApiUnload,
         };
       }
     }
@@ -700,8 +723,11 @@ export default class LLMon extends View {
 
   renderSidebarModelRow(t, m, compact) {
     const unloading = this.unloadingKeys.has(m.key);
+    const confirmingStop =
+      m.unloadMethod === "process" && Date.now() < (this.confirmStopUntil.get(m.key) ?? 0);
     const memBytes = m.vramBytes ?? m.sizeBytes;
     const memText = formatBytes(memBytes);
+    const memColor = sizeTone(t, memBytes);
     const badgeBg = t.surface ?? t.hover;
     const bColor = badgeColor(t, m.kind);
 
@@ -754,7 +780,7 @@ export default class LLMon extends View {
           div()
             .flex_none()
             .text_size(11)
-            .text_color(t.muted)
+            .text_color(memColor)
             .child(memText)
         )
       )
@@ -762,20 +788,38 @@ export default class LLMon extends View {
         m.unloadable
           ? h_flex()
               .id(`llmon-unload-${m.key}`)
-              .w(18)
-              .h(18)
+              .when(confirmingStop, (el) =>
+                el
+                  .h(18)
+                  .px(5)
+                  .bg(t.ansi1 ?? t.blocked)
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(t.solid_foreground ?? t.foreground)
+              )
+              .when(!confirmingStop, (el) =>
+                el
+                  .w(18)
+                  .h(18)
+                  .text_size(12)
+                  .text_color(unloading ? t.accent : t.dim)
+                  .hover((s) => s.bg(t.selected).text_color(t.ansi1 ?? t.blocked ?? t.foreground))
+              )
               .flex_none()
               .items_center()
               .justify_center()
               .rounded(4)
-              .text_size(12)
-              .text_color(unloading ? t.accent : t.dim)
-              .hover((s) => s.bg(t.selected).text_color(t.ansi1 ?? t.blocked ?? t.foreground))
               .cursor_pointer()
-              .tooltip(unloading ? "Unloading…" : m.unloadHint || `Unload ${m.displayName}`)
+              .tooltip(
+                unloading
+                  ? "Unloading…"
+                  : confirmingStop
+                    ? "Click again to stop local server process (SIGTERM)"
+                    : m.unloadHint || `Unload ${m.displayName}`
+              )
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => this.onUnloadOne(cx, m))
-              .child(unloading ? "…" : "×")
+              .child(unloading ? "…" : confirmingStop ? "Stop?" : "×")
           : h_flex()
               .w(18)
               .h(18)
@@ -1082,6 +1126,10 @@ export default class LLMon extends View {
     const cards = this.poll.models.length
       ? this.poll.models.map((m) => {
           const unloading = this.unloadingKeys.has(m.key);
+          const confirmingStop =
+            m.unloadMethod === "process" && Date.now() < (this.confirmStopUntil.get(m.key) ?? 0);
+          const copied = this.copiedModelKey === m.key && Date.now() < this.copiedModelUntil;
+          const memBytes = m.vramBytes ?? m.sizeBytes;
           const metaParts = [];
           if (m.vramBytes) metaParts.push(`VRAM ${formatBytes(m.vramBytes)}`);
           if (m.sizeBytes && m.sizeBytes !== m.vramBytes) metaParts.push(`Size ${formatBytes(m.sizeBytes)}`);
@@ -1097,9 +1145,11 @@ export default class LLMon extends View {
 
           const actionLabel = unloading
             ? "Unloading…"
-            : m.unloadMethod === "process"
-              ? "Stop Server"
-              : "Unload";
+            : confirmingStop
+              ? "Confirm Stop"
+              : m.unloadMethod === "process"
+                ? "Stop Server"
+                : "Unload";
 
           return h_flex()
             .id(`llmon-card-${m.key}`)
@@ -1150,41 +1200,75 @@ export default class LLMon extends View {
                 .child(
                   div()
                     .text_size(11)
-                    .text_color(t.muted)
+                    .text_color(sizeTone(t, memBytes))
                     .truncate()
                     .child(metaParts.length ? metaParts.join("  ·  ") : m.modelId)
                 )
             )
             .child(
-              m.unloadable
-                ? h_flex()
-                    .id(`llmon-detail-unload-${m.key}`)
+              h_flex()
+                .gap(6)
+                .flex_none()
+                .items_center()
+                .child(
+                  h_flex()
+                    .id(`llmon-copy-${m.key}`)
                     .h(26)
-                    .px(10)
-                    .flex_none()
+                    .px(8)
                     .items_center()
                     .justify_center()
                     .rounded(6)
                     .bg(t.hover)
-                    .hover((s) =>
-                      s
-                        .bg(t.ansi1 ?? t.blocked ?? t.selected)
-                        .text_color(t.solid_foreground ?? t.foreground)
-                    )
+                    .hover((s) => s.bg(t.selected))
                     .cursor_pointer()
-                    .text_size(11)
-                    .font_medium()
-                    .text_color(t.foreground)
-                    .tooltip(m.unloadHint)
+                    .text_size(10.5)
+                    .text_color(copied ? (t.ansi2 ?? t.accent ?? t.foreground) : t.muted)
+                    .tooltip(`Copy model ID: ${m.modelId}`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => this.onUnloadOne(cx, m))
-                    .child(actionLabel)
-                : div()
-                    .px(8)
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .tooltip(m.unloadHint)
-                    .child("Read-only")
+                    .on_click((_e, cx) => {
+                      cx.write_to_clipboard(m.modelId);
+                      const until = Date.now() + 1800;
+                      this.copiedModelKey = m.key;
+                      this.copiedModelUntil = until;
+                      cx.notify();
+                      cx.spawn(async (cx) => {
+                        await cx.sleep(1850);
+                        if (this.copiedModelUntil === until) cx.notify();
+                      });
+                    })
+                    .child(copied ? "Copied" : "Copy ID")
+                )
+                .child(
+                  m.unloadable
+                    ? h_flex()
+                        .id(`llmon-detail-unload-${m.key}`)
+                        .h(26)
+                        .px(10)
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(6)
+                        .bg(confirmingStop ? (t.ansi1 ?? t.blocked) : t.hover)
+                        .hover((s) =>
+                          s
+                            .bg(t.ansi1 ?? t.blocked ?? t.selected)
+                            .text_color(t.solid_foreground ?? t.foreground)
+                        )
+                        .cursor_pointer()
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(confirmingStop ? (t.solid_foreground ?? t.foreground) : t.foreground)
+                        .tooltip(confirmingStop ? "Click again to stop server process" : m.unloadHint)
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click((_e, cx) => this.onUnloadOne(cx, m))
+                        .child(actionLabel)
+                    : div()
+                        .px(8)
+                        .text_size(11)
+                        .text_color(t.dim)
+                        .tooltip(m.unloadHint)
+                        .child("Read-only")
+                )
             );
         })
       : [
@@ -1342,6 +1426,29 @@ export default class LLMon extends View {
               )
           )
       )
+      .when(this.formKind === "openai", (el) =>
+        el.child(
+          h_flex()
+            .id("llmon-toggle-api-unload")
+            .h(24)
+            .px(8)
+            .self_start()
+            .items_center()
+            .rounded(5)
+            .bg(this.formAllowApiUnload ? t.selected : t.hover)
+            .hover((s) => s.bg(t.selected))
+            .cursor_pointer()
+            .text_size(11)
+            .text_color(this.formAllowApiUnload ? t.foreground : t.muted)
+            .tooltip("Enable if this server supports POST /models/unload (e.g. mlx-serve, llama router)")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              this.formAllowApiUnload = !this.formAllowApiUnload;
+              cx.notify();
+            })
+            .child(`Allow POST /models/unload: ${this.formAllowApiUnload ? "On" : "Off"}`)
+        )
+      )
       .when(Boolean(this.formError), (el) =>
         el.child(div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(this.formError))
       )
@@ -1490,7 +1597,7 @@ export default class LLMon extends View {
                       .text_size(9.5)
                       .font_semibold()
                       .text_color(badgeColor(t, ep.kind))
-                      .child(meta.badge)
+                      .child(ep.badge || meta.badge)
                   )
                   .child(
                     div()
@@ -1510,6 +1617,18 @@ export default class LLMon extends View {
                         .text_size(9.5)
                         .text_color(t.muted)
                         .child("Token")
+                    )
+                  )
+                  .when(ep.kind === "openai" && Boolean(ep.allowApiUnload), (el) =>
+                    el.child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.hover)
+                        .text_size(9.5)
+                        .text_color(t.muted)
+                        .child("API Unload")
                     )
                   )
               )
@@ -1719,6 +1838,18 @@ export default class LLMon extends View {
       .id("llmon-detail-root")
       .size_full()
       .bg(t.popover ?? t.chrome ?? t.surface)
+      .when(Boolean(this.handle), (el) => el.track_focus(this.handle))
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.editingEndpointId !== null) {
+            this.cancelEndpointForm(cx);
+            this.handle?.focus();
+          } else if (overlayId) {
+            closeOverlay(overlayId);
+          }
+          cx.stop_propagation();
+        }
+      })
       .on_size_change((size, cx) => {
         const zoom = settings().zoom || 1;
         const w = Math.round(size.width / zoom);

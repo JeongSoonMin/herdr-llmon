@@ -54,6 +54,7 @@ export function defaultEndpoints() {
       id: "lmstudio-bionic",
       name: "LM Studio Bionic",
       kind: "lmstudio",
+      badge: "LMB",
       url: "http://127.0.0.1:1235",
       token: "",
       enabled: true,
@@ -132,6 +133,14 @@ function sanitizeId(raw, fallback) {
   return cleaned || fallback;
 }
 
+function sanitizeBadge(raw) {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 4);
+  return cleaned || null;
+}
+
 export function normalizeEndpointEntry(entry, fallbackId = "custom") {
   if (!entry || typeof entry !== "object") return null;
   const kind = normalizeKind(entry.kind);
@@ -147,7 +156,12 @@ export function normalizeEndpointEntry(entry, fallbackId = "custom") {
   const token = typeof entry.token === "string" ? entry.token.trim() : "";
   const enabled = typeof entry.enabled === "boolean" ? entry.enabled : true;
   const builtin = Boolean(entry.builtin);
-  return { id, name, kind, url, token, enabled, builtin };
+  const badge = sanitizeBadge(entry.badge);
+  const allowApiUnload = Boolean(entry.allowApiUnload);
+  const out = { id, name, kind, url, token, enabled, builtin };
+  if (badge) out.badge = badge;
+  if (allowApiUnload) out.allowApiUnload = true;
+  return out;
 }
 
 export function normalizeConfig(raw) {
@@ -170,8 +184,13 @@ export function normalizeConfig(raw) {
       id = `${normalized.id}-${suffix++}`;
     }
     seenIds.add(id);
-    const builtin = defaultById.has(id) ? true : normalized.builtin;
-    endpoints.push({ ...normalized, id, builtin });
+    const def = defaultById.get(id);
+    const builtin = Boolean(def) || normalized.builtin;
+    const merged = { ...normalized, id, builtin };
+    if (def?.badge && !merged.badge) {
+      merged.badge = def.badge;
+    }
+    endpoints.push(merged);
   }
 
   for (const def of defaults) {

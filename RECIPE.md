@@ -2,16 +2,18 @@
 
 A local LLM model monitor and unload panel that lives in Herdr's sidebar right below `Agents`, showing currently loaded models across Ollama, LM Studio, LM Studio Bionic (`127.0.0.1:1235`), llama.cpp, and MLX/vLLM/OpenAI-compatible servers alongside a floating Details & Endpoints window.
 
+![LLMon](preview.png)
+
 ## What you see
 
-- **Sidebar panel (`164px` tall, `min: 76`, `max: 360`):**
+- **Sidebar panel (`120px` tall, `min: 68`, `max: 360`):**
   - **Header (`30px`):** `LLMon` title + live summary badge (`2 · 14.2G`, `idle`, `offline`, or `paused`), with a shortcut tooltip when `layout.toggle:llmon` is bound, plus `Clear` (when 2+ unloadable models are loaded), `↻` refresh, polling interval (`3s` / `10s` / `⏸`), and pop-out (`↗`) buttons.
-  - **Model rows:** Provider badge (`OL`, `LM`, `LC`, `MLX`, `vLLM`, `OA`), truncated model display name with full metadata tooltip, VRAM/memory size, and `×` unload button.
+  - **Model rows:** Provider badge (`OL`, `LM`, `LMB`, `LC`, `MLX`, `vLLM`, `OA`), truncated model display name with full metadata tooltip, VRAM/memory size (warning/alert colors at `>= 14G` / `>= 24G`), and `×` unload button (2-click `×` → `Stop?` confirmation when stopping a local server process).
   - **Empty / offline states:** Shows `No models loaded` with online server names when servers are running idle, or `No local LLM server running` with a `Configure endpoints ↗` button when none are reachable.
 - **Collapsed rail (`< 160px` wide):** Centered `LLM`, loaded model count, and total VRAM / `idle` / `off`; clicking opens the detail window.
-- **Floating detail & settings window (`540×600px`):**
-  - **Models tab:** Live endpoint status strip, `Unload All` control, and detailed cards per loaded model (VRAM, size, GPU%, quantization, parameter size, context length, TTL/PID, and `Unload` / `Stop Server`).
-  - **Endpoints tab:** Built-in and custom endpoints with `On`/`Off` toggle, `Test`, `Edit`, `Delete` (for custom endpoints), `Reset Defaults`, and an inline Add/Edit form supporting Provider Kind, Name, Base URL, and masked Bearer Token.
+- **Floating detail & settings window (`540×600px`, `Esc` closes form or window):**
+  - **Models tab:** Live endpoint status strip, `Unload All` control, and detailed cards per loaded model (VRAM, size, GPU%, quantization, parameter size, context length, TTL or `pinned (∞)`, PID, `Copy ID`, and `Unload` / `Stop Server` → `Confirm Stop`).
+  - **Endpoints tab:** Built-in and custom endpoints with `On`/`Off` toggle, `Test`, `Edit`, `Delete` (for custom endpoints), `Reset Defaults`, and an inline Add/Edit form supporting Provider Kind, Name, Base URL, masked Bearer Token, and `Allow POST /models/unload` for OpenAI-compatible servers.
 
 ## How it behaves
 
@@ -26,7 +28,7 @@ A local LLM model monitor and unload panel that lives in Herdr's sidebar right b
 - `mods/llmon/config.js` (endpoint presets, URL/config validation, persistence in `data/llmon/config.json`).
 - `mods/llmon/providers.js` (HTTP polling & unload adapters for Ollama, LM Studio, llama.cpp, and OpenAI-compatible servers, plus localhost LLM process detection).
 - `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`), and `herdr`.
-- Layout placement: insert `{ "id": "llmon", "type": "block", "content": { "mod": "llmon" }, "size": { "px": 164 }, "min": 76, "max": 360 }` into `sidebar-lists.children` right after `agents` in the user's active personal layout (only cloning if on a shipped read-only layout).
+- Layout placement: insert `{ "id": "llmon", "type": "block", "content": { "mod": "llmon" }, "size": { "px": 120 }, "min": 68, "max": 360 }` into `sidebar-lists.children` right after `agents` in the user's active personal layout (only cloning if on a shipped read-only layout).
 - `keys.json`: `"global": { "cmd-shift-o": "layout.toggle:llmon" }`.
 
 ## Watch out

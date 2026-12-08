@@ -124,6 +124,24 @@ export async function detectLocalServerProcess(port, deps = {}) {
   }
 }
 
+export function formatRemaining(iso) {
+  if (!iso) return null;
+  const raw = String(iso).trim();
+  if (raw.startsWith("0001-")) return "pinned (∞)";
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return null;
+  if (parsed <= 0) return "pinned (∞)";
+  const ms = parsed - Date.now();
+  if (ms > 365 * 86400 * 1000) return "pinned (∞)";
+  if (ms <= 0) return "expiring";
+  const sec = Math.ceil(ms / 1000);
+  if (sec < 60) return `${sec}s left`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m left`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m left`;
+}
+
 function makeModelItem(endpoint, fields) {
   const meta = PROVIDER_META[endpoint.kind] ?? PROVIDER_META.openai;
   return {
@@ -132,7 +150,7 @@ function makeModelItem(endpoint, fields) {
     endpointName: endpoint.name,
     endpointUrl: endpoint.url,
     kind: endpoint.kind,
-    badge: fields.badge ?? meta.badge,
+    badge: fields.badge || endpoint.badge || meta.badge,
     modelId: fields.modelId,
     displayName: fields.displayName ?? fields.modelId,
     sizeBytes: typeof fields.sizeBytes === "number" && Number.isFinite(fields.sizeBytes) ? fields.sizeBytes : null,
@@ -384,18 +402,24 @@ async function pollOpenAi(endpoint, deps) {
 
   return rawList.map((m) => {
     const id = String(m.id ?? m.model);
+    const allowApi = Boolean(endpoint.allowApiUnload);
+    const unloadable = Boolean(proc) || allowApi;
+    const unloadMethod = proc ? "process" : allowApi ? "api" : "none";
+    const unloadHint = proc
+      ? `Unload via /models/unload or stop local ${proc.engineLabel} (PID ${proc.pid})`
+      : allowApi
+        ? "Unload via POST /models/unload"
+        : "Enable 'API Unload' in Endpoints if this server supports /models/unload";
     return makeModelItem(endpoint, {
-      badge: proc?.badge ?? "OA",
+      badge: proc?.badge || endpoint.badge || "OA",
       modelId: id,
       displayName: id,
       sizeBytes: rawList.length === 1 ? (proc?.rssBytes ?? null) : null,
       status: "loaded",
       pid: proc?.pid ?? null,
-      unloadable: Boolean(proc),
-      unloadMethod: proc ? "process" : "none",
-      unloadHint: proc
-        ? `Unload via /models/unload or stop local ${proc.engineLabel} (PID ${proc.pid})`
-        : "Remote OpenAI endpoint has no standard unload API",
+      unloadable,
+      unloadMethod,
+      unloadHint,
     });
   });
 }
@@ -550,13 +574,24 @@ export async function unloadModel(model, endpoint, deps = {}) {
     if (v1.ok) return { method: "api", detail: "lmstudio/v1" };
 
     if (local && (v1.status === 0 || v1.status === 404 || v1.status === 405 || v1.status === 501)) {
+      const port = getPortFromUrl(endpoint.url);
+      const lmsArgs =
+        port && port !== 1234
+          ? ["unload", model.modelId, "--host", `127.0.0.1:${port}`]
+          : ["unload", model.modelId];
       const lmsHome = `${homeFn()}/.lmstudio/bin/lms`;
-      await execFirstAvailable(
-        ["lms", lmsHome, "/opt/homebrew/bin/lms", "/usr/local/bin/lms"],
-        ["unload", model.modelId],
-        execFn
-      );
-      return { method: "cli", detail: "lms unload" };
+      try {
+        await execFirstAvailable(
+          ["lms", lmsHome, "/opt/homebrew/bin/lms", "/usr/local/bin/lms"],
+          lmsArgs,
+          execFn
+        );
+        return { method: "cli", detail: "lms unload" };
+      } catch (cliErr) {
+        throw new Error(
+          `LM Studio unload failed on port ${port ?? "unknown"} (HTTP ${v1.status || "error"}, CLI: ${String(cliErr?.message ?? cliErr)})`
+        );
+      }
     }
     throw new Error(`LM Studio unload failed (HTTP ${v1.status || "error"})`);
   }
