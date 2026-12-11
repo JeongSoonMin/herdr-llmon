@@ -24,7 +24,7 @@ A local LLM model monitor and unload panel that lives in Herdr's sidebar right b
 
 ## Built from
 
-- `mods/llmon/mod.json` (`place: "none"`, `"overlay": { "width": 540, "height": 600 }`, palette actions `layout.toggle` for `id: "llmon"` and `mod.open` for `name: "llmon"`).
+- `mods/llmon/mod.json` (`place: "none"`, `"overlay": { "kind": "window", "key": "llmon-detail", "width": 540, "height": 600 }` — the `window` kind makes overlays opened via `mod.open` (palette) draggable and position-remembering like the pop-out button's window; palette actions `layout.toggle` for `id: "llmon"` and `mod.open` for `name: "llmon"`).
 - `mods/llmon/config.js` (endpoint presets, URL/config validation, persistence in `data/llmon/config.json`).
 - `mods/llmon/providers.js` (HTTP polling & unload adapters for Ollama, LM Studio, llama.cpp, and OpenAI-compatible servers, plus localhost LLM process detection).
 - `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`), and `herdr`.

@@ -1,6 +1,8 @@
 {
   "place": "none",
   "overlay": {
+    "kind": "window",
+    "key": "llmon-detail",
     "width": 540,
     "height": 600
   },
