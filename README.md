@@ -46,10 +46,11 @@ Ask your agent inside Herdr:
      "max": 360
    }
    ```
-4. Merge `keys.json` into `~/.config/herdr-app/keys.json` to bind `Cmd+Shift+O` to toggle the panel:
+4. *(Optional)* Merge `keys.json` into `~/.config/herdr-app/keys.json` to bind `Cmd+Shift+O` to toggle the panel:
    ```json
    "cmd-shift-o": "layout.toggle:llmon"
    ```
+   The mod registers this shortcut automatically on first launch when `Cmd+Shift+O` is free, and never overwrites an existing binding — so you can skip this step if you prefer to bind the key yourself.
 5. Verify:
    ```sh
    herdr-app check ~/.config/herdr-app/mods/llmon

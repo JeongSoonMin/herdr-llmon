@@ -1,12 +1,16 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import * as fs from "fs/promises";
 import {
+  appHome,
   checking,
   closeOverlay,
+  exec,
   keys,
   layout,
   openOverlay,
   props,
+  readTextFile,
   settings,
   shared,
   theme,
@@ -23,6 +27,7 @@ import {
   saveConfig,
 } from "./config.js";
 import { formatRemaining, pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
+import { planKeyRegistration, boundMarker } from "./keybind.js";
 
 const SIDEBAR_ID = "sidebar";
 const DEFAULT_SIDEBAR_WIDTH = 268;
@@ -89,6 +94,62 @@ function badgeColor(t, kind) {
   if (kind === "lmstudio") return t.ansi5 ?? t.accent ?? t.foreground;
   if (kind === "llamacpp") return t.ansi3 ?? t.done ?? t.foreground;
   return t.ansi6 ?? t.ansi2 ?? t.foreground;
+}
+
+// One-time self-registration of the Cmd+Shift+O sidebar-toggle shortcut so a
+// plain folder-copy install (or an installer that skips the keys.json merge
+// step) still gets a working keybinding. Herdr applies keys live, no restart.
+// Never overwrites an existing binding; bails out silently on any problem and
+// retries on the next launch until it succeeds or the chord/action is taken.
+async function writeTextAtomic(filePath, content) {
+  const dir = filePath.slice(0, filePath.lastIndexOf("/"));
+  if (window()?.platform === "windows") {
+    await fs.writeFile(filePath, content);
+    return;
+  }
+  const tmpPath = `${dir}/.tmp-keys-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  await fs.writeFile(tmpPath, content);
+  try {
+    const r = await exec("mv", [tmpPath, filePath], { timeout: 10_000 });
+    if (r.code !== 0) throw new Error(`mv failed with code ${r.code}`);
+  } catch {
+    await fs.writeFile(filePath, content);
+    try { await fs.unlink(tmpPath); } catch {}
+  }
+}
+
+export async function ensureKeyBinding() {
+  try {
+    let flag = null;
+    try { flag = localStorage.getItem(boundMarker); } catch {}
+    if (flag === "1") return;
+
+    const home = String(appHome() ?? "").replace(/\/+$/, "");
+    if (!home) return;
+    const keysPath = `${home}/keys.json`;
+
+    let text = null;
+    try { text = await readTextFile(keysPath); } catch { return; }
+    if (text === null || text === undefined) return; // no keys file yet — retry next launch
+
+    let keysObj;
+    try { keysObj = JSON.parse(text); } catch { return; } // corrupt — leave untouched, retry later
+
+    const plan = planKeyRegistration(keysObj);
+    if (plan.status !== "register") {
+      // already-bound / chord-taken are terminal decisions: record and stop.
+      // invalid means an unreadable file — do not set the flag, retry next launch.
+      if (plan.status === "already-bound" || plan.status === "chord-taken") {
+        try { localStorage.setItem(boundMarker, "1"); } catch {}
+      }
+      return;
+    }
+
+    await writeTextAtomic(keysPath, `${JSON.stringify(plan.updatedKeys, null, 2)}\n`);
+    try { localStorage.setItem(boundMarker, "1"); } catch {}
+  } catch {
+    // Registration must never break the mod; swallow and retry next launch.
+  }
 }
 
 export default class LLMon extends View {
@@ -216,6 +277,10 @@ export default class LLMon extends View {
     }
 
     if (checking()) return;
+
+    // One-time shortcut self-registration (see ensureKeyBinding above).
+    // Fire-and-forget: never throws, guarded by a localStorage flag.
+    ensureKeyBinding();
 
     this.lastRevision = Number(shared("llmon.revision") ?? 0);
     this.bootstrap(cx);

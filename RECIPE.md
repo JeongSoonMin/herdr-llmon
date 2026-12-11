@@ -27,15 +27,16 @@ A local LLM model monitor and unload panel that lives in Herdr's sidebar right b
 - `mods/llmon/mod.json` (`place: "none"`, `"overlay": { "kind": "window", "key": "llmon-detail", "width": 540, "height": 600 }` — the `window` kind makes overlays opened via `mod.open` (palette) draggable and position-remembering like the pop-out button's window; palette actions `layout.toggle` for `id: "llmon"` and `mod.open` for `name: "llmon"`).
 - `mods/llmon/config.js` (endpoint presets, URL/config validation, persistence in `data/llmon/config.json`).
 - `mods/llmon/providers.js` (HTTP polling & unload adapters for Ollama, LM Studio, llama.cpp, and OpenAI-compatible servers, plus localhost LLM process detection).
-- `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`), and `herdr`.
+- `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`), and `herdr` (`appHome`, `checking`, `closeOverlay`, `exec`, `keys`, `layout`, `openOverlay`, `props`, `readTextFile`, `settings`, `shared`, `theme`, `window`), plus `mods/llmon/keybind.js` (pure planning logic for the one-time shortcut self-registration).
 - Layout placement: insert `{ "id": "llmon", "type": "block", "content": { "mod": "llmon" }, "size": { "px": 120 }, "min": 68, "max": 360 }` into `sidebar-lists.children` right after `agents` in the user's active personal layout (only cloning if on a shipped read-only layout).
-- `keys.json`: `"global": { "cmd-shift-o": "layout.toggle:llmon" }`.
+- `keys.json`: `"global": { "cmd-shift-o": "layout.toggle:llmon" }`. The mod also self-registers this binding on first launch when it is missing (see Watch out), so a plain folder copy gets the shortcut without any manual merge.
 
 ## Watch out
 
 - Never edit shipped layouts directly; edit the user's active personal layout in place (or clone first if currently on a shipped layout).
 - `checking()` is guarded in `init()`, `loadConfig()`, and `saveConfig()` so `herdr-app check` does not perform network requests, write config files, or start timers.
 - Note that `cmd-shift-l` is bound by default to `layout.switch` in Herdr, so `llmon` uses `cmd-shift-o`.
+- **First-launch shortcut self-registration:** on its first real launch the mod reads `~/.config/herdr-app/keys.json` and — only when `layout.toggle:llmon` is bound nowhere and `cmd-shift-o` is free in every section — adds `"cmd-shift-o": "layout.toggle:llmon"` to `global` with an atomic write (Herdr applies keys live, no restart). It never overwrites or shadows an existing binding: a taken chord or pre-existing action leaves the file untouched. A one-time `localStorage` flag prevents re-registration, so removing the shortcut on purpose sticks. Corrupt/missing/unreadable key files are left alone and retried on the next launch.
 
 ## Done when
 
