@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import * as fs from "fs/promises";
 import {
   appHome,
@@ -27,6 +27,7 @@ import {
   saveConfig,
 } from "./config.js";
 import { formatRemaining, pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
+import { LOG_REFRESH_MS, LOG_SCAN_MS, discoverLogSources, fetchLogTail } from "./logs.js";
 import { planKeyRegistration, boundMarker } from "./keybind.js";
 
 const SIDEBAR_ID = "sidebar";
@@ -195,9 +196,22 @@ export default class LLMon extends View {
     this.testResultById = {};
     this.confirmResetUntil = 0;
 
+    // Live server-log tail state (detail window only)
+    this.logScroll = null; // ScrollHandle for the log pane, created in init below
+    /** @type {{ key: string, label: string, path: string }[]} */
+    this.logSources = []; // discovered sources, re-scanned periodically
+    this.logSelectedKey = null;
+    /** @type {string[]} */
+    this.logLines = [];
+    this.logError = null;
+    this.logBusy = false;
+    this.logFetchedAt = 0;
+    this.logScannedAt = 0;
+    this.logClosed = false; // guards async tasks that finish after close()
+
     const p = props();
     const isDetail = Boolean(p?.detail || p?.overlay);
-    if (p?.initialTab === "endpoints" || p?.initialTab === "models") {
+    if (p?.initialTab === "endpoints" || p?.initialTab === "models" || p?.initialTab === "logs") {
       this.activeTab = p.initialTab;
     }
 
@@ -229,6 +243,7 @@ export default class LLMon extends View {
     if (isDetail) {
       this.handle = cx.focus_handle();
       this.handle.focus();
+      this.logScroll = ScrollHandle.new();
       this.nameInput = InputState.new({ placeholder: "Display name (e.g. Local MLX)" });
       this.nameInput.on("change", (_e, cx) => {
         this.formName = this.nameInput.value();
@@ -288,11 +303,15 @@ export default class LLMon extends View {
   }
 
   async close() {
+    this.logClosed = true;
     for (const inp of [this.nameInput, this.urlInput, this.tokenInput]) {
       try {
         inp?.release();
       } catch {}
     }
+    try {
+      this.logScroll?.release();
+    } catch {}
   }
 
   bootstrap(cx) {
@@ -361,6 +380,14 @@ export default class LLMon extends View {
       this.lastRevision = rev;
       this.refreshNow(cx);
       return;
+    }
+
+    // Live log tailing runs while the detail window shows the Logs tab, even
+    // when model polling is paused — watching logs is an explicit act. The
+    // window-visibility gate below keeps it from burning cycles hidden.
+    if (this.isDetail() && this.activeTab === "logs") {
+      const winNow = window();
+      if (!winNow || winNow.visible) this.pullLogs(cx);
     }
 
     if (this.paused || this.busy) return;
@@ -713,6 +740,84 @@ export default class LLMon extends View {
       this.testResultById = {};
       await this.runPoll(cx);
       this.setFeedback(cx, "info", "Reset endpoints to defaults");
+    });
+  }
+
+  // --- Live server-log tail (Logs tab) -------------------------------------
+
+  // True when the log pane sits at its bottom edge (or was never laid out),
+  // meaning new lines should pull the view down. Read synchronously before a
+  // refresh so a user reading mid-scroll is not yanked to the bottom.
+  isLogAtBottom() {
+    if (!this.logScroll || this.logClosed) return true;
+    try {
+      const offset = this.logScroll.offset();
+      const viewport = this.logScroll.viewport_size();
+      const content = this.logScroll.content_size();
+      if (!content || content.height <= 0) return true;
+      return (offset?.y ?? 0) + (viewport?.height ?? 0) >= content.height - 1;
+    } catch {
+      return true;
+    }
+  }
+
+  selectLogSource(cx, sourceKey) {
+    if (this.logSelectedKey === sourceKey) return;
+    this.logSelectedKey = sourceKey;
+    cx.notify();
+    this.pullLogs(cx, { forceScan: true });
+  }
+
+  // One tail pull: re-discovers sources at most every LOG_SCAN_MS (or on
+  // demand), then tails the selected source's newest file. Runs at most one
+  // fetch at a time; throttled to LOG_REFRESH_MS unless forced.
+  /** @param {{ forceScan?: boolean }} [opts] */
+  pullLogs(cx, opts = {}) {
+    if (this.logBusy || this.logClosed || checking()) return;
+    const forceScan = Boolean(opts.forceScan);
+    if (!forceScan && Date.now() - this.logFetchedAt < LOG_REFRESH_MS) return;
+    const followBottom = this.isLogAtBottom();
+    this.logBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const needsScan =
+          forceScan || !this.logSources.length || Date.now() - this.logScannedAt >= LOG_SCAN_MS;
+        if (needsScan) {
+          const sources = await discoverLogSources(this.config.endpoints, {
+            platform: window()?.platform,
+          });
+          if (!this.logClosed) {
+            this.logSources = sources;
+            this.logScannedAt = Date.now();
+            const stillPresent = sources.find((s) => s.key === this.logSelectedKey);
+            if (!stillPresent) this.logSelectedKey = sources[0]?.key ?? null;
+          }
+        }
+        const selected = this.logSources.find((s) => s.key === this.logSelectedKey) ?? null;
+        if (this.logClosed) return;
+        if (!selected) {
+          this.logLines = [];
+          this.logError = null;
+        } else {
+          const res = await fetchLogTail(selected.path);
+          if (this.logClosed) return;
+          if (res.ok) {
+            this.logLines = res.lines ?? [];
+            this.logError = null;
+          } else {
+            this.logError = res.error || "Could not read the log file";
+          }
+        }
+        this.logFetchedAt = Date.now();
+        cx.notify();
+        if (followBottom && this.logScroll && !this.logClosed && this.logLines.length > 0) {
+          try {
+            this.logScroll.scroll_to_item(this.logLines.length - 1);
+          } catch {}
+        }
+      } finally {
+        this.logBusy = false;
+      }
     });
   }
 
@@ -1781,6 +1886,200 @@ export default class LLMon extends View {
     return items;
   }
 
+  renderDetailLogsTab(t) {
+    const sources = this.logSources ?? [];
+    const selected = sources.find((s) => s.key === this.logSelectedKey) ?? null;
+    const monoFont = window()?.platform === "macos" ? "Menlo" : null;
+
+    if (!sources.length) {
+      return v_flex()
+        .id("llmon-log-tab")
+        .flex_1()
+        .min_h(0)
+        .gap(8)
+        .child(
+          v_flex()
+            .p(16)
+            .gap(6)
+            .rounded(8)
+            .bg(t.surface ?? t.hover)
+            .child(
+              div()
+                .text_size(12)
+                .font_medium()
+                .text_color(t.muted)
+                .child("No server log files found")
+            )
+            .child(
+              v_flex()
+                .gap(3)
+                .pt(2)
+                .children([
+                  "Live tails come from log files the servers write themselves:",
+                  "LM Studio → ~/.lmstudio/server-logs  ·  Bionic → ~/.lmstudio/apps/bionic/server-logs",
+                  "Ollama → ~/.ollama/logs/server.log",
+                  "llama.cpp / MLX / vLLM print to stdout, so there is no file to tail.",
+                ].map((line) =>
+                  div().text_size(11).text_color(t.dim).child(line)
+                ))
+            )
+        )
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(
+              this.actionButton(
+                t,
+                "llmon-log-rescan-empty",
+                "↻ Rescan",
+                "Look for server log files again",
+                (_e, cx) => this.pullLogs(cx, { forceScan: true }),
+                { h: 24, px: 10 }
+              )
+            )
+        );
+    }
+
+    const chips = h_flex()
+      .gap(6)
+      .flex_wrap()
+      .items_center()
+      .flex_none()
+      .children(
+        sources.map((s) => {
+          const active = s.key === this.logSelectedKey;
+          return h_flex()
+            .id(`llmon-log-chip-${s.key}`)
+            .h(24)
+            .px(8)
+            .gap(5)
+            .items_center()
+            .rounded(6)
+            .bg(active ? t.selected : t.hover)
+            .hover((st) => st.bg(t.selected))
+            .cursor_pointer()
+            .tooltip(s.path)
+            .text_size(11)
+            .font_medium()
+            .text_color(active ? t.foreground : t.muted)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.selectLogSource(cx, s.key))
+            .child(
+              div()
+                .w(6)
+                .h(6)
+                .rounded(3)
+                .bg(active ? (t.ansi2 ?? t.accent) : t.dim)
+            )
+            .child(s.label);
+        })
+      );
+
+    const paneHeader = h_flex()
+      .gap(6)
+      .items_center()
+      .justify_between()
+      .px(10)
+      .py(6)
+      .flex_none()
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .tooltip(selected?.path ?? "")
+          .child(selected ? selected.path : "No log file")
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .flex_none()
+          .when(this.logLines.length > 0, (el) =>
+            el.child(
+              div()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child(`${this.logLines.length} lines · live`)
+            )
+          )
+          .child(
+            this.actionButton(
+              t,
+              "llmon-log-rescan",
+              "↻",
+              "Rescan log sources & refresh now",
+              (_e, cx) => this.pullLogs(cx, { forceScan: true })
+            )
+          )
+      );
+
+    let paneBody;
+    if (this.logError) {
+      paneBody = v_flex()
+        .flex_1()
+        .min_h(0)
+        .px(10)
+        .py(8)
+        .child(
+          div().text_size(11).text_color(t.ansi1 ?? t.blocked).truncate().child(this.logError)
+        );
+    } else if (!this.logLines.length) {
+      paneBody = v_flex()
+        .flex_1()
+        .min_h(0)
+        .px(10)
+        .py(8)
+        .items_center()
+        .justify_center()
+        .child(div().text_size(11).text_color(t.dim).child("Log file is empty"));
+    } else {
+      paneBody = v_flex()
+        .id("llmon-log-body")
+        .flex_1()
+        .min_h(0)
+        .px(10)
+        .py(8)
+        .overflow_y_scrollbar()
+        .when(Boolean(this.logScroll), (el) => el.track_scroll(this.logScroll))
+        .children(
+          this.logLines.map((line) =>
+            div()
+              .text_size(10.5)
+              .line_height(1.4)
+              .when(Boolean(monoFont), (el) => el.font_family(monoFont))
+              .text_color(t.muted ?? t.dim)
+              .child(line)
+          )
+        );
+    }
+
+    return v_flex()
+      .id("llmon-log-tab")
+      .flex_1()
+      .min_h(0)
+      .gap(8)
+      .child(chips)
+      .child(
+        v_flex()
+          .id("llmon-log-pane")
+          .flex_1()
+          .min_h(0)
+          .rounded(8)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.surface ?? t.hover)
+          .overflow_hidden()
+          .child(paneHeader)
+          .child(paneBody)
+      );
+  }
+
   renderDetail(t, overlayId) {
     const topBar = h_flex()
       .h(36)
@@ -1871,6 +2170,27 @@ export default class LLMon extends View {
             cx.notify();
           })
           .child(`Endpoints (${this.poll.onlineCount}/${this.poll.enabledCount})`)
+      )
+      .child(
+        h_flex()
+          .id("llmon-tab-logs")
+          .h(26)
+          .px(10)
+          .items_center()
+          .rounded(6)
+          .bg(this.activeTab === "logs" ? t.selected : t.hover)
+          .hover((s) => s.bg(t.selected))
+          .cursor_pointer()
+          .text_size(11.5)
+          .font_medium()
+          .text_color(this.activeTab === "logs" ? t.foreground : t.dim)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            this.activeTab = "logs";
+            cx.notify();
+            this.pullLogs(cx, { forceScan: true });
+          })
+          .child("Logs")
       );
 
     const body = [];
@@ -1893,7 +2213,11 @@ export default class LLMon extends View {
       );
     }
 
-    if (this.activeTab === "endpoints") {
+    if (this.activeTab === "logs") {
+      // The log pane owns its scrolling (live tail + follow-bottom), so this
+      // branch drops the outer scrollbar and lets the pane fill the window.
+      body.push(this.renderDetailLogsTab(t));
+    } else if (this.activeTab === "endpoints") {
       body.push(...this.renderDetailEndpointsTab(t));
     } else {
       body.push(...this.renderDetailModelsTab(t));
@@ -1926,15 +2250,24 @@ export default class LLMon extends View {
       .child(topBar)
       .child(tabs)
       .child(
-        v_flex()
-          .id("llmon-detail-body")
-          .flex_1()
-          .min_h(0)
-          .p(12)
-          .gap(8)
-          .overflow_y_scrollbar()
-          .mode("hover")
-          .children(body)
+        this.activeTab === "logs"
+          ? v_flex()
+              .id("llmon-detail-body")
+              .flex_1()
+              .min_h(0)
+              .px(12)
+              .pb(12)
+              .gap(8)
+              .children(body)
+          : v_flex()
+              .id("llmon-detail-body")
+              .flex_1()
+              .min_h(0)
+              .p(12)
+              .gap(8)
+              .overflow_y_scrollbar()
+              .mode("hover")
+              .children(body)
       );
   }
 

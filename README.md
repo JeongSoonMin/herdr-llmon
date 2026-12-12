@@ -64,6 +64,7 @@ Ask your agent inside Herdr:
 - **Floating Details & Endpoints window (`↗`, `Esc` to close):**
   - **Models tab:** Server status strip, loaded model cards (VRAM, GPU%, quantization, parameters, context length, TTL/pinned status/PID), `Copy ID` button, and individual or batch unload.
   - **Endpoints tab:** Toggle built-in servers on/off, customize ports/URLs/Bearer tokens, enable `POST /models/unload` for compatible OpenAI endpoints, test connectivity, or add custom local/remote endpoints.
+  - **Logs tab:** Live tail (~1.5s refresh) of the server log files that exist on disk — LM Studio (`~/.lmstudio/server-logs`), LM Studio Bionic (`~/.lmstudio/apps/bionic/server-logs`), Ollama (`~/.ollama/logs/server.log`). Newest file per app (by mtime, so a rotated/ restarted server is picked up automatically), source chips to switch between them, auto-follow scroll that yields when you scroll up to read, and a `↻` rescan button. llama.cpp / MLX / vLLM print to stdout, so they have no log file to tail.
 - **Config persistence:** Saved cleanly at `~/.config/herdr-app/data/llmon/config.json` and synchronized live between sidebar and detail windows via `shared("llmon.revision")`.
 
 ## License

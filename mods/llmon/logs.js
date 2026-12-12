@@ -1,0 +1,210 @@
+// Log-source discovery + tail fetching for the detail window's Logs tab.
+// Servers that write their own log files on disk (LM Studio, LM Studio Bionic,
+// Ollama) can be tailed live; llama.cpp / MLX / vLLM print to stdout and have
+// no file to follow. All IO goes through injectable deps (execFn/homeFn/
+// platform) so the module stays unit-testable under plain Node with stubs.
+import { exec, home } from "herdr";
+
+/**
+ * @typedef {Object} ExecResult
+ * @property {number} code
+ * @property {string} [stdout]
+ * @property {string} [stderr]
+ */
+/**
+ * @typedef {Object} LogDeps
+ * @property {(cmd: string, args?: string[], opts?: { timeout?: number }) => Promise<ExecResult>} [execFn]
+ * @property {() => string} [homeFn]
+ * @property {string} [platform]
+ * @property {number} [maxLines]
+ */
+/** @typedef {{ key: string, label: string, path: string }} LogSource */
+
+export const LOG_MAX_LINES = 400; // lines kept and shown per tail
+export const LOG_REFRESH_MS = 1500; // live-tail cadence while the Logs tab is open
+export const LOG_SCAN_MS = 15000; // sources are re-discovered at most every N ms
+
+/** @param {...string} parts */
+function joinPath(...parts) {
+  return parts
+    .filter((p) => p !== undefined && p !== null && p !== "")
+    .map((p, idx) => {
+      const s = String(p).replace(/\\/g, "/");
+      return idx === 0 ? s.replace(/\/+$/, "") : s.replace(/^\/+|\/+$/g, "");
+    })
+    .filter(Boolean)
+    .join("/");
+}
+
+// "…/2026-12/2026-12-05.3.log" -> [2026, 12, 2026, 12, 5, 3] for ordering;
+// null when the name does not follow LM Studio's dated log convention.
+/** @param {string} path @returns {number[] | null} */
+export function logFileSortKey(path) {
+  const m = /(\d{4})-(\d{2})\/(\d{4})-(\d{2})-(\d{2})\.(\d+)\.log$/i.exec(String(path ?? ""));
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])];
+}
+
+/** @param {string} text @returns {string[]} */
+export function splitLogLines(text) {
+  const s = String(text ?? "");
+  if (!s) return [];
+  const body = s.endsWith("\n") ? s.slice(0, -1) : s;
+  return body.split(/\r?\n/);
+}
+
+/** @param {ExecResult | null} res @returns {string[]} */
+function stdoutLines(res) {
+  return String(res?.stdout ?? "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * @param {string} rootDir
+ * @param {LogDeps} deps
+ * @returns {Promise<string[]>}
+ */
+async function findLogFiles(rootDir, deps) {
+  const execFn = deps.execFn ?? exec;
+  try {
+    const res = await execFn(
+      "find",
+      [rootDir, "-maxdepth", "2", "-name", "*.log", "-type", "f"],
+      { timeout: 3000 }
+    );
+    if (!res || res.code !== 0) return [];
+    return stdoutLines(res);
+  } catch {
+    return [];
+  }
+}
+
+// Newest file by mtime (`ls -t`), falling back to the dated-name key order when
+// ls is unavailable. The active server is whichever file was written last, so
+// mtime wins over filename order.
+/**
+ * @param {string[]} paths
+ * @param {LogDeps} deps
+ * @returns {Promise<string | null>}
+ */
+async function newestLogFile(paths, deps) {
+  if (!paths.length) return null;
+  const execFn = deps.execFn ?? exec;
+  try {
+    const res = await execFn("ls", ["-t", ...paths], { timeout: 3000 });
+    const sorted = stdoutLines(res?.code === 0 ? res : null);
+    if (sorted.length) return sorted[0];
+  } catch {
+    // fall through to the name-order fallback
+  }
+  let best = paths[0];
+  let bestKey = logFileSortKey(best);
+  for (const candidate of paths.slice(1)) {
+    const candKey = logFileSortKey(candidate);
+    if (!candKey) continue;
+    if (!bestKey || compareKeys(candKey, bestKey) > 0) {
+      best = candidate;
+      bestKey = candKey;
+    }
+  }
+  return best;
+}
+
+/** @param {number[]} a @param {number[]} b @returns {number} */
+function compareKeys(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const diff = (a[i] ?? -1) - (b[i] ?? -1);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+// Returns [{ key, label, path }] — one entry per distinct log file location
+// with content: LM Studio / Bionic server-log dirs (newest file each) and the
+// Ollama server.log. `key` is stable across re-scans so a user's source choice
+// survives rotation into a newer dated file.
+/**
+ * @param {any[]} endpoints
+ * @param {LogDeps} [deps]
+ * @returns {Promise<LogSource[]>}
+ */
+export async function discoverLogSources(endpoints, deps = {}) {
+  const platform = String(deps.platform ?? "macos");
+  if (platform === "windows") return []; // no find/ls/tail toolchain assumed
+  const homeDir = String((deps.homeFn ?? home)() ?? "").replace(/\/+$/, "");
+  if (!homeDir) return [];
+
+  const enabled = (endpoints ?? []).filter((e) => e && e.enabled !== false);
+  /** @type {Map<string, LogSource>} */
+  const sources = new Map();
+  const pathsSeen = new Set();
+
+  /**
+   * @param {string} sourceKey
+   * @param {string} label
+   * @param {string | null} path
+   */
+  const addSource = (sourceKey, label, path) => {
+    if (!path || pathsSeen.has(path)) return;
+    pathsSeen.add(path);
+    sources.set(sourceKey, { key: sourceKey, label, path });
+  };
+
+  if (enabled.some((e) => e.kind === "lmstudio")) {
+    const roots = [
+      { dir: joinPath(homeDir, ".lmstudio", "server-logs"), label: "LM Studio" },
+      {
+        dir: joinPath(homeDir, ".lmstudio", "apps", "bionic", "server-logs"),
+        label: "LM Studio Bionic",
+      },
+    ];
+    for (const root of roots) {
+      const files = await findLogFiles(root.dir, deps);
+      if (!files.length) continue;
+      addSource(`lmstudio::${root.dir}`, root.label, await newestLogFile(files, deps));
+    }
+  }
+
+  for (const ep of enabled.filter((e) => e.kind === "ollama")) {
+    const serverLog = joinPath(homeDir, ".ollama", "logs", "server.log");
+    if (pathsSeen.has(serverLog)) continue;
+    const execFn = deps.execFn ?? exec;
+    try {
+      const res = await execFn("test", ["-f", serverLog], { timeout: 2000 });
+      if (res && res.code === 0) addSource(`ollama::${ep.id}`, ep.name || "Ollama", serverLog);
+    } catch {
+      // probe failed — treat as no log file
+    }
+  }
+
+  return [...sources.values()];
+}
+
+// Last N lines of a log file via `tail` (avoids readTextFile's size cap on
+// large, fast-growing logs). Never throws; failures come back as { ok:false }.
+/**
+ * @param {string | null} path
+ * @param {LogDeps} [deps]
+ * @returns {Promise<{ ok: boolean, path?: string, lines?: string[], error?: string }>}
+ */
+export async function fetchLogTail(path, deps = {}) {
+  const execFn = deps.execFn ?? exec;
+  if (!path) return { ok: false, error: "No log file selected" };
+  const maxLines =
+    Number.isFinite(deps.maxLines) && deps.maxLines > 0 ? Math.floor(deps.maxLines) : LOG_MAX_LINES;
+  try {
+    const res = await execFn("tail", ["-n", String(maxLines), path], { timeout: 4000 });
+    if (!res) return { ok: false, error: "tail failed to run" };
+    if (res.code !== 0) {
+      return {
+        ok: false,
+        error: String(res.stderr ?? "").trim() || `tail exited with ${res.code}`,
+      };
+    }
+    return { ok: true, path, lines: splitLogLines(res.stdout) };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err) };
+  }
+}

@@ -1,0 +1,155 @@
+// Tests for the detail window's live log tail (mods/llmon/logs.js):
+//   - splitLogLines / logFileSortKey (pure)
+//   - discoverLogSources (find/ls/test against a fixture home, real binaries
+//     via the runtime stub's exec)
+//   - fetchLogTail (tail against fixture files, including >cap truncation)
+// Run from the repo root: node --test tests/
+import test from "node:test";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import fs from "node:fs/promises";
+import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+register("./runtime-hook.mjs", import.meta.url);
+
+const { exec: stubExec } = await import("./runtime-stub.mjs");
+const {
+  LOG_MAX_LINES,
+  splitLogLines,
+  logFileSortKey,
+  discoverLogSources,
+  fetchLogTail,
+} = await import("../mods/llmon/logs.js");
+
+// --- fixtures -----------------------------------------------------------------
+
+async function makeFixtureHome() {
+  const dir = mkdtempSync(join(tmpdir(), "llmon-logs-"));
+  // LM Studio main server logs: name order and mtime order deliberately differ
+  // (02 is the later date but the older write) so newest-by-mtime is provable.
+  const lmsDir = join(dir, ".lmstudio", "server-logs", "2026-12");
+  await fs.mkdir(lmsDir, { recursive: true });
+  writeFileSync(join(lmsDir, "2026-12-01.1.log"), "[INFO] main server a\n");
+  writeFileSync(join(lmsDir, "2026-12-02.1.log"), "[INFO] main server b\n");
+  writeFileSync(join(dir, ".lmstudio", "server-logs", "2026-12", "notes.txt"), "ignore me\n");
+  await fs.mkdir(join(dir, ".lmstudio", "server-logs", "deep", "x", "y"), { recursive: true });
+  writeFileSync(join(dir, ".lmstudio", "server-logs", "deep", "x", "y", "z.log"), "too deep\n");
+  const older = new Date(Date.now() - 3600_000);
+  utimesSync(join(lmsDir, "2026-12-02.1.log"), older, older);
+
+  // Bionic server logs (separate app dir, same convention).
+  const bionicDir = join(dir, ".lmstudio", "apps", "bionic", "server-logs", "2026-12");
+  await fs.mkdir(bionicDir, { recursive: true });
+  writeFileSync(join(bionicDir, "2026-12-05.1.log"), "[INFO] bionic server\n");
+
+  // Ollama server log.
+  const ollamaDir = join(dir, ".ollama", "logs");
+  await fs.mkdir(ollamaDir, { recursive: true });
+  writeFileSync(join(ollamaDir, "server.log"), "[INFO] ollama up\n");
+  return dir;
+}
+
+const homeDeps = (dir) => ({ homeFn: () => dir, platform: "macos" });
+
+const ENDPOINTS = [
+  { id: "lmstudio", kind: "lmstudio", enabled: true },
+  { id: "lmstudio-bionic", kind: "lmstudio", enabled: true },
+  { id: "ollama", kind: "ollama", enabled: true },
+];
+
+// --- pure helpers ---------------------------------------------------------------
+
+test("splitLogLines trims one trailing newline and splits CRLF", () => {
+  assert.deepEqual(splitLogLines(""), []);
+  assert.deepEqual(splitLogLines("\n"), [""]);
+  assert.deepEqual(splitLogLines("a\n"), ["a"]);
+  assert.deepEqual(splitLogLines("a\r\nb"), ["a", "b"]);
+  assert.deepEqual(splitLogLines("a\n\n"), ["a", ""]);
+});
+
+test("logFileSortKey parses LM Studio dated names only", () => {
+  assert.deepEqual(logFileSortKey("/h/.lmstudio/server-logs/2026-12/2026-12-05.3.log"), [
+    2026, 12, 2026, 12, 5, 3,
+  ]);
+  assert.equal(logFileSortKey("/h/server.log"), null);
+});
+
+// --- discovery --------------------------------------------------------------------
+
+test("discoverLogSources finds newest file per app dir plus ollama", async () => {
+  const dir = await makeFixtureHome();
+  const sources = await discoverLogSources(ENDPOINTS, homeDeps(dir));
+  assert.equal(sources.length, 3);
+
+  const byLabel = Object.fromEntries(sources.map((s) => [s.label, s]));
+  // mtime wins over filename order: 01.1 was written after 02.1.
+  assert.ok(byLabel["LM Studio"].path.endsWith("2026-12-01.1.log"));
+  assert.ok(byLabel["LM Studio Bionic"].path.endsWith("2026-12-05.1.log"));
+  assert.ok(byLabel.Ollama.path.endsWith(join(".ollama", "logs", "server.log")));
+  // keys are stable identifiers, distinct per root
+  assert.notEqual(byLabel["LM Studio"].key, byLabel["LM Studio Bionic"].key);
+});
+
+test("discoverLogSources skips disabled kinds and missing dirs", async () => {
+  const dir = await makeFixtureHome();
+  // ollama endpoint disabled + no lmstudio endpoints -> nothing
+  assert.deepEqual(
+    await discoverLogSources([{ id: "ollama", kind: "ollama", enabled: false }], homeDeps(dir)),
+    []
+  );
+  // lmstudio only, ollama dir removed from the fixture
+  const { rm } = await import("node:fs/promises");
+  await rm(join(dir, ".ollama"), { recursive: true, force: true });
+  const sources = await discoverLogSources(
+    [{ id: "lmstudio", kind: "lmstudio", enabled: true }],
+    homeDeps(dir)
+  );
+  assert.equal(sources.length, 2); // main + bionic roots still have files
+});
+
+test("discoverLogSources returns nothing on windows or empty home", async () => {
+  const dir = await makeFixtureHome();
+  assert.deepEqual(await discoverLogSources(ENDPOINTS, { ...homeDeps(dir), platform: "windows" }), []);
+  assert.deepEqual(await discoverLogSources(ENDPOINTS, { homeFn: () => "", platform: "macos" }), []);
+});
+
+test("newestLogFile falls back to dated-name order when ls fails", async () => {
+  const dir = await makeFixtureHome();
+  // passthrough exec that only breaks `ls`
+  const execFn = async (cmd, args, opts) =>
+    cmd === "ls" ? { code: 127, stdout: "", stderr: "ls missing" } : stubExec(cmd, args, opts);
+  const sources = await discoverLogSources([{ id: "lmstudio", kind: "lmstudio", enabled: true }], {
+    ...homeDeps(dir),
+    execFn,
+  });
+  const main = sources.find((s) => s.label === "LM Studio");
+  assert.ok(main.path.endsWith("2026-12-02.1.log")); // later date wins by name key
+});
+
+// --- tail ---------------------------------------------------------------------------
+
+test("fetchLogTail returns the last N lines and caps at LOG_MAX_LINES", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llmon-tail-"));
+  const path = join(dir, "big.log");
+  const all = [];
+  for (let i = 0; i < 500; i++) all.push(`line-${String(i).padStart(3, "0")}`);
+  writeFileSync(path, `${all.join("\n")}\n`);
+
+  const res = await fetchLogTail(path, { homeFn: () => dir });
+  assert.equal(res.ok, true);
+  assert.equal(res.lines.length, LOG_MAX_LINES);
+  assert.equal(res.lines[0], "line-100");
+  assert.equal(res.lines[res.lines.length - 1], "line-499");
+
+  const small = await fetchLogTail(path, { maxLines: 3 });
+  assert.deepEqual(small.lines, ["line-497", "line-498", "line-499"]);
+});
+
+test("fetchLogTail reports missing files instead of throwing", async () => {
+  const res = await fetchLogTail("/nonexistent/llmon-test.log");
+  assert.equal(res.ok, false);
+  assert.match(String(res.error), /No such file|not found|exited/i);
+  assert.equal((await fetchLogTail(null)).ok, false);
+});

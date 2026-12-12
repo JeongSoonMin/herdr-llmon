@@ -71,3 +71,12 @@ export function h_flex() { return {}; }
 export function v_flex() { return {}; }
 export class InputState {}
 export function Input() { return {}; }
+
+// Scroll position handle for overflow areas (detail window's log pane).
+export class ScrollHandle {
+  offset() { return { x: 0, y: 0 }; }
+  viewport_size() { return { width: 0, height: 0 }; }
+  content_size() { return { width: 0, height: 0 }; }
+  scroll_to_item() {}
+  release() { return true; }
+}

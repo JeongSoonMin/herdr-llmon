@@ -14,6 +14,7 @@ A local LLM model monitor and unload panel that lives in Herdr's sidebar right b
 - **Floating detail & settings window (`540×600px`, `Esc` closes form or window):**
   - **Models tab:** Live endpoint status strip, `Unload All` control, and detailed cards per loaded model (VRAM, size, GPU%, quantization, parameter size, context length, TTL or `pinned (∞)`, PID, `Copy ID`, and `Unload` / `Stop Server` → `Confirm Stop`).
   - **Endpoints tab:** Built-in and custom endpoints with `On`/`Off` toggle, `Test`, `Edit`, `Delete` (for custom endpoints), `Reset Defaults`, and an inline Add/Edit form supporting Provider Kind, Name, Base URL, masked Bearer Token, and `Allow POST /models/unload` for OpenAI-compatible servers.
+  - **Logs tab:** Live tail of on-disk server logs — LM Studio (`~/.lmstudio/server-logs`), LM Studio Bionic (`~/.lmstudio/apps/bionic/server-logs`), Ollama (`~/.ollama/logs/server.log`) — newest file per app, source chips, follow-bottom auto-scroll (yields when you scroll up), `↻` rescan. Refreshes every ~1.5s while the tab is open and the window is visible; llama.cpp / MLX / vLLM have no log file (stdout only) and are called out in the empty state.
 
 ## How it behaves
 
@@ -27,7 +28,8 @@ A local LLM model monitor and unload panel that lives in Herdr's sidebar right b
 - `mods/llmon/mod.json` (`place: "none"`, `"overlay": { "kind": "window", "key": "llmon-detail", "width": 540, "height": 600 }` — the `window` kind makes overlays opened via `mod.open` (palette) draggable and position-remembering like the pop-out button's window; palette actions `layout.toggle` for `id: "llmon"` and `mod.open` for `name: "llmon"`).
 - `mods/llmon/config.js` (endpoint presets, URL/config validation, persistence in `data/llmon/config.json`).
 - `mods/llmon/providers.js` (HTTP polling & unload adapters for Ollama, LM Studio, llama.cpp, and OpenAI-compatible servers, plus localhost LLM process detection).
-- `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`), and `herdr` (`appHome`, `checking`, `closeOverlay`, `exec`, `keys`, `layout`, `openOverlay`, `props`, `readTextFile`, `settings`, `shared`, `theme`, `window`), plus `mods/llmon/keybind.js` (pure planning logic for the one-time shortcut self-registration).
+- `mods/llmon/logs.js` (log-source discovery for the Logs tab — newest `.log` per LM Studio / Bionic server-log dir via `find` + `ls -t`, Ollama `server.log` probe — and `tail -n` fetching, all through injectable deps for unit tests).
+- `mods/llmon/main.js` exporting `class LLMon extends View` using `gpui-kit`, `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`, `ScrollHandle`), and `herdr` (`appHome`, `checking`, `closeOverlay`, `exec`, `keys`, `layout`, `openOverlay`, `props`, `readTextFile`, `settings`, `shared`, `theme`, `window`), plus `mods/llmon/keybind.js` (pure planning logic for the one-time shortcut self-registration).
 - Layout placement: insert `{ "id": "llmon", "type": "block", "content": { "mod": "llmon" }, "size": { "px": 120 }, "min": 68, "max": 360 }` into `sidebar-lists.children` right after `agents` in the user's active personal layout (only cloning if on a shipped read-only layout).
 - `keys.json`: `"global": { "cmd-shift-o": "layout.toggle:llmon" }`. The mod also self-registers this binding on first launch when it is missing (see Watch out), so a plain folder copy gets the shortcut without any manual merge.
 
