@@ -221,6 +221,8 @@ export function bumpRevision() {
   }
 }
 
+// Corrupt or unreadable config falls back to defaults so the panel still renders;
+// the raw file stays untouched until an explicit save repairs it via CAS.
 export async function loadConfig() {
   if (checking()) return { version: 1, endpoints: defaultEndpoints() };
   try {
@@ -240,12 +242,11 @@ export async function saveConfig(config) {
   const dir = configDir();
   const json = `${JSON.stringify(normalized, null, 2)}\n`;
   await fs.mkdir(dir, { recursive: true });
+  // CAS commit against the on-disk snapshot: if the file changed underneath us
+  // (manual edit or another llmon surface), refuse instead of clobbering —
+  // callers surface the error through their own feedback path.
   const prev = await readTextFile(path).catch(() => null);
-  try {
-    await writeTextFile(path, json, prev);
-  } catch {
-    await fs.writeFile(path, json);
-  }
+  await writeTextFile(path, json, prev);
   bumpRevision();
   return normalized;
 }

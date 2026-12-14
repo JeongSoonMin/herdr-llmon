@@ -1,11 +1,9 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import * as fs from "fs/promises";
 import {
   appHome,
   checking,
   closeOverlay,
-  exec,
   keys,
   layout,
   openOverlay,
@@ -15,6 +13,7 @@ import {
   shared,
   theme,
   window,
+  writeTextFile,
 } from "herdr";
 import {
   PROVIDER_KINDS,
@@ -48,7 +47,6 @@ function findNode(node, id) {
 function formatBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "–";
   const gib = bytes / (1024 ** 3);
-  if (gib >= 10) return `${gib.toFixed(1)}G`;
   if (gib >= 1) return `${gib.toFixed(1)}G`;
   const mib = bytes / (1024 ** 2);
   if (mib >= 1) return `${Math.round(mib)}M`;
@@ -102,23 +100,6 @@ function badgeColor(t, kind) {
 // step) still gets a working keybinding. Herdr applies keys live, no restart.
 // Never overwrites an existing binding; bails out silently on any problem and
 // retries on the next launch until it succeeds or the chord/action is taken.
-async function writeTextAtomic(filePath, content) {
-  const dir = filePath.slice(0, filePath.lastIndexOf("/"));
-  if (window()?.platform === "windows") {
-    await fs.writeFile(filePath, content);
-    return;
-  }
-  const tmpPath = `${dir}/.tmp-keys-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  await fs.writeFile(tmpPath, content);
-  try {
-    const r = await exec("mv", [tmpPath, filePath], { timeout: 10_000 });
-    if (r.code !== 0) throw new Error(`mv failed with code ${r.code}`);
-  } catch {
-    await fs.writeFile(filePath, content);
-    try { await fs.unlink(tmpPath); } catch {}
-  }
-}
-
 export async function ensureKeyBinding() {
   try {
     let flag = null;
@@ -146,7 +127,10 @@ export async function ensureKeyBinding() {
       return;
     }
 
-    await writeTextAtomic(keysPath, `${JSON.stringify(plan.updatedKeys, null, 2)}\n`);
+    // CAS commit against the snapshot read above — a concurrent keys.json edit
+    // (e.g. from modman) must not be clobbered; on conflict the outer catch skips
+    // this launch and retries next time.
+    await writeTextFile(keysPath, `${JSON.stringify(plan.updatedKeys, null, 2)}\n`, text);
     try { localStorage.setItem(boundMarker, "1"); } catch {}
   } catch {
     // Registration must never break the mod; swallow and retry next launch.
@@ -662,7 +646,12 @@ export default class LLMon extends View {
     }
 
     cx.spawn(async (cx) => {
-      this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      try {
+        this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      } catch (err) {
+        this.setFeedback(cx, "error", `Save failed: ${err?.message ?? err}`);
+        return;
+      }
       this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
       this.editingEndpointId = null;
       this.formError = null;
@@ -676,7 +665,12 @@ export default class LLMon extends View {
       item.id === ep.id ? { ...item, enabled: !item.enabled } : item
     );
     cx.spawn(async (cx) => {
-      this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      try {
+        this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      } catch (err) {
+        this.setFeedback(cx, "error", `Save failed: ${err?.message ?? err}`);
+        return;
+      }
       this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
       await this.runPoll(cx);
     });
@@ -687,7 +681,12 @@ export default class LLMon extends View {
     const nextEndpoints = this.config.endpoints.filter((item) => item.id !== ep.id);
     if (this.editingEndpointId === ep.id) this.editingEndpointId = null;
     cx.spawn(async (cx) => {
-      this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      try {
+        this.config = await saveConfig({ version: 1, endpoints: nextEndpoints });
+      } catch (err) {
+        this.setFeedback(cx, "error", `Save failed: ${err?.message ?? err}`);
+        return;
+      }
       this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
       await this.runPoll(cx);
       this.setFeedback(cx, "info", `Removed "${ep.name}"`);
@@ -735,7 +734,12 @@ export default class LLMon extends View {
     this.confirmResetUntil = 0;
     this.editingEndpointId = null;
     cx.spawn(async (cx) => {
-      this.config = await saveConfig({ version: 1, endpoints: defaultEndpoints() });
+      try {
+        this.config = await saveConfig({ version: 1, endpoints: defaultEndpoints() });
+      } catch (err) {
+        this.setFeedback(cx, "error", `Reset failed: ${err?.message ?? err}`);
+        return;
+      }
       this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
       this.testResultById = {};
       await this.runPoll(cx);

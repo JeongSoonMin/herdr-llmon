@@ -35,6 +35,8 @@ function buildHeaders(endpoint, extraHeaders = {}) {
 export async function fetchJson(url, options = {}, deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const timeoutMs = deps.timeoutMs ?? 2500;
+  // Timeout only applies when the caller injects a context sleep (cx.sleep — it is
+  // cancellable with the view); herdr's fetch has no abort option to race against.
   const sleepFn = deps.sleepFn ?? null;
 
   const requestPromise = fetchFn(url, options);
