@@ -2,6 +2,7 @@
 //   - splitLogLines / logFileSortKey (pure)
 //   - discoverLogSources (find/ls/test against a fixture home, real binaries
 //     via the runtime stub's exec)
+//   - pickActiveLogSourceKey (active-server default selection)
 //   - fetchLogTail (tail against fixture files, including >cap truncation)
 // Run from the repo root: node --test tests/
 import test from "node:test";
@@ -21,6 +22,7 @@ const {
   logFileSortKey,
   discoverLogSources,
   fetchLogTail,
+  pickActiveLogSourceKey,
 } = await import("../mods/llmon/logs.js");
 
 // --- fixtures -----------------------------------------------------------------
@@ -126,6 +128,71 @@ test("newestLogFile falls back to dated-name order when ls fails", async () => {
   });
   const main = sources.find((s) => s.label === "LM Studio");
   assert.ok(main.path.endsWith("2026-12-02.1.log")); // later date wins by name key
+});
+
+// --- active-server default pick ---------------------------------------------------
+
+test("pickActiveLogSourceKey matches an ollama endpoint by id", async () => {
+  const dir = await makeFixtureHome();
+  const sources = await discoverLogSources(ENDPOINTS, homeDeps(dir));
+  // lmstudio is online but idle; only the ollama server has a loaded model.
+  const picked = await pickActiveLogSourceKey(sources, [
+    { endpointId: "lmstudio", kind: "lmstudio", online: true, models: [] },
+    { endpointId: "ollama", kind: "ollama", online: true, models: [{ modelId: "llama3" }] },
+  ]);
+  assert.equal(picked, `ollama::ollama`); // key embedded with the endpoint id (ENDPOINTS[2])
+});
+
+test("pickActiveLogSourceKey prefers the root whose log was written last", async () => {
+  const dir = await makeFixtureHome();
+  // Make write order unambiguous: both main-server files are stale, Bionic is fresh.
+  const stale = new Date(Date.now() - 7200_000);
+  utimesSync(join(dir, ".lmstudio", "server-logs", "2026-12", "2026-12-01.1.log"), stale, stale);
+  utimesSync(join(dir, ".lmstudio", "server-logs", "2026-12", "2026-12-02.1.log"), stale, stale);
+
+  const sources = await discoverLogSources(
+    [{ id: "lmstudio", kind: "lmstudio", enabled: true }],
+    homeDeps(dir)
+  );
+  // One serving lmstudio endpoint (no id in the source keys) with both roots present.
+  const picked = await pickActiveLogSourceKey(sources, [
+    { endpointId: "lmstudio", kind: "lmstudio", online: true, models: [{ modelId: "qwen" }] },
+  ]);
+  const bionic = sources.find((s) => s.label === "LM Studio Bionic");
+  assert.equal(picked, bionic.key); // newest-written file belongs to the active server
+
+  // If ls cannot rank them, fall back to discovery order without throwing.
+  const execFn = async (cmd, args, opts) =>
+    cmd === "ls" ? { code: 127, stdout: "", stderr: "ls missing" } : stubExec(cmd, args, opts);
+  const fallback = await pickActiveLogSourceKey(
+    sources,
+    [{ endpointId: "lmstudio", kind: "lmstudio", online: true, models: [{}] }],
+    { execFn }
+  );
+  assert.equal(fallback, sources[0].key);
+});
+
+test("pickActiveLogSourceKey returns null when nothing tailable is active", async () => {
+  const dir = await makeFixtureHome();
+  const sources = await discoverLogSources(ENDPOINTS, homeDeps(dir));
+  // idle (no loaded models) or offline servers don't count as active
+  assert.equal(
+    await pickActiveLogSourceKey(sources, [
+      { endpointId: "lmstudio", kind: "lmstudio", online: true, models: [] },
+      { endpointId: "ollama", kind: "ollama", online: false, models: [] },
+    ]),
+    null
+  );
+  // an active stdout-only server (llama.cpp) has no log file to pick
+  assert.equal(
+    await pickActiveLogSourceKey(sources, [
+      { endpointId: "lc", kind: "llamacpp", online: true, models: [{ modelId: "m" }] },
+    ]),
+    null
+  );
+  // no statuses at all (poll never ran) and empty sources are safe
+  assert.equal(await pickActiveLogSourceKey(sources, undefined), null);
+  assert.equal(await pickActiveLogSourceKey([], [{ endpointId: "x", kind: "ollama", online: true, models: [{}] }]), null);
 });
 
 // --- tail ---------------------------------------------------------------------------

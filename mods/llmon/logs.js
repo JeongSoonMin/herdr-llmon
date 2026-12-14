@@ -182,6 +182,58 @@ export async function discoverLogSources(endpoints, deps = {}) {
   return [...sources.values()];
 }
 
+// Picks the source of an LLM server that is active right now: online with at
+// least one loaded model in the latest poll. Exact endpoint-id keys win
+// (Ollama embeds the id); LM Studio's main and Bionic roots share a kind, so
+// when several roots of one active kind exist, the file written last belongs to
+// the server actually serving — newest mtime wins. Returns null when no active
+// server matches a discovered source; callers then fall back to their own
+// default. Never throws.
+/**
+ * @param {LogSource[]} sources
+ * @param {{ endpointId?: string, kind?: string, online?: boolean, models?: unknown[] }[]} [statuses]
+ * @param {LogDeps} [deps]
+ * @returns {Promise<string | null>}
+ */
+export async function pickActiveLogSourceKey(sources, statuses, deps = {}) {
+  const list = Array.isArray(sources) ? sources : [];
+  if (!list.length) return null;
+  const active = (Array.isArray(statuses) ? statuses : []).filter(
+    (st) => st && st.online !== false && Array.isArray(st.models) && st.models.length > 0
+  );
+  if (!active.length) return null;
+
+  // Exact endpoint-id keys win first (Ollama keys embed the id).
+  for (const st of active) {
+    const hit = list.find((src) => src.key === `${st.kind}::${st.endpointId}`);
+    if (hit) return hit.key;
+  }
+
+  // Kind-level candidates: LM Studio roots don't carry endpoint ids, so match
+  // by the `kind::` prefix instead.
+  const prefixes = [...new Set(active.map((st) => `${st.kind}::`))];
+  const candidates = list.filter((src) => prefixes.some((p) => src.key.startsWith(p)));
+  if (!candidates.length) return null;
+  if (candidates.length === 1) return candidates[0].key;
+
+  // Several roots for one active kind: a single `ls -t` ranks them newest-first,
+  // i.e. the root whose log is being written right now is the active server.
+  const execFn = deps.execFn ?? exec;
+  try {
+    const res = await execFn("ls", ["-t", "--", ...candidates.map((c) => c.path)], { timeout: 3000 });
+    if (res && res.code === 0) {
+      const byPath = new Map(candidates.map((c) => [c.path, c.key]));
+      for (const line of stdoutLines(res)) {
+        const hit = byPath.get(line);
+        if (hit) return hit;
+      }
+    }
+  } catch {
+    // fall through to discovery order
+  }
+  return candidates[0].key;
+}
+
 // Last N lines of a log file via `tail` (avoids readTextFile's size cap on
 // large, fast-growing logs). Never throws; failures come back as { ok:false }.
 /**

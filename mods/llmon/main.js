@@ -26,7 +26,7 @@ import {
   saveConfig,
 } from "./config.js";
 import { formatRemaining, pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
-import { LOG_REFRESH_MS, LOG_SCAN_MS, discoverLogSources, fetchLogTail } from "./logs.js";
+import { LOG_REFRESH_MS, LOG_SCAN_MS, discoverLogSources, fetchLogTail, pickActiveLogSourceKey } from "./logs.js";
 import { planKeyRegistration, boundMarker } from "./keybind.js";
 
 const SIDEBAR_ID = "sidebar";
@@ -794,7 +794,13 @@ export default class LLMon extends View {
             this.logSources = sources;
             this.logScannedAt = Date.now();
             const stillPresent = sources.find((s) => s.key === this.logSelectedKey);
-            if (!stillPresent) this.logSelectedKey = sources[0]?.key ?? null;
+            if (!stillPresent) {
+              // Nothing chosen yet (first open of the Logs tab) or the previous
+              // pick vanished: default to an LLM server that is active right now
+              // (loaded models in the latest poll), else discovery order.
+              const activeKey = await pickActiveLogSourceKey(sources, this.poll?.statuses ?? []);
+              this.logSelectedKey = activeKey ?? sources[0]?.key ?? null;
+            }
           }
         }
         const selected = this.logSources.find((s) => s.key === this.logSelectedKey) ?? null;
