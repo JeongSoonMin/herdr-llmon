@@ -62,7 +62,23 @@ export const shared = () => null;
 export function closeOverlay() {}
 export function openOverlay() {}
 export async function setShared() {}
-export async function writeTextFile() {}
+// Mirrors the runtime contract (gpui-kit.d.ts): write only when the file still
+// matches `expected` (null = must not exist yet); reject stale snapshots; replace atomically.
+export async function writeTextFile(path, text, expected) {
+  let current = null;
+  try {
+    current = await fs.readFile(path, "utf8");
+  } catch {
+    current = null;
+  }
+  if (current !== (expected ?? null)) {
+    throw new Error(`stale snapshot: ${path} no longer matches the expected content`);
+  }
+  const tmp = `${path}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  await fs.writeFile(tmp, text);
+  await fs.rename(tmp, path);
+  return null;
+}
 
 // gpui-kit / gpui-base surface used at module scope.
 export class View {}
