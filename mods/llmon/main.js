@@ -9,6 +9,7 @@ import {
   openOverlay,
   props,
   readTextFile,
+  setShared,
   settings,
   shared,
   theme,
@@ -28,6 +29,7 @@ import {
 import { formatRemaining, pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
 import { LOG_REFRESH_MS, LOG_SCAN_MS, discoverLogSources, fetchLogTail, pickActiveLogSourceKey } from "./logs.js";
 import { planKeyRegistration, boundMarker } from "./keybind.js";
+import { DETAIL_BEAT_KEY, BEAT_REFRESH_MS, shouldAutoPoll } from "./pollsync.js";
 
 const SIDEBAR_ID = "sidebar";
 const DEFAULT_SIDEBAR_WIDTH = 268;
@@ -193,6 +195,10 @@ export default class LLMon extends View {
     this.logScannedAt = 0;
     this.logClosed = false; // guards async tasks that finish after close()
 
+    // Poll-ownership heartbeat (pollsync.js): the details-overlay instance stamps
+    // DETAIL_BEAT_KEY in the shared store so other instances skip their polls.
+    this.lastBeatAt = 0;
+
     const p = props();
     const isDetail = Boolean(p?.detail || p?.overlay);
     if (p?.initialTab === "endpoints" || p?.initialTab === "models" || p?.initialTab === "logs") {
@@ -275,6 +281,11 @@ export default class LLMon extends View {
       });
     }
 
+    // Details overlay: claim poll ownership right away so the sidebar behind it
+    // yields on its next tick instead of doubling every endpoint check. No-op
+    // under `herdr-app check` (stampDetailBeat guards).
+    if (isDetail) this.stampDetailBeat(true);
+
     if (checking()) return;
 
     // One-time shortcut self-registration (see ensureKeyBinding above).
@@ -288,6 +299,14 @@ export default class LLMon extends View {
 
   async close() {
     this.logClosed = true;
+    // Hand poll ownership back immediately (pollsync.js): other instances see
+    // no fresh heartbeat and resume polling on their next tick. If close()
+    // never runs, the stale-heartbeat timeout covers it anyway.
+    if (this.isDetail() && !checking()) {
+      try {
+        setShared(DETAIL_BEAT_KEY, 0);
+      } catch {}
+    }
     for (const inp of [this.nameInput, this.urlInput, this.tokenInput]) {
       try {
         inp?.release();
@@ -312,6 +331,21 @@ export default class LLMon extends View {
   isDetail() {
     const p = props();
     return Boolean(p?.detail || p?.overlay);
+  }
+
+  // Heartbeat for poll ownership (pollsync.js): while this details instance
+  // lives it tells other instances "I own the endpoint checks". Throttled to
+  // BEAT_REFRESH_MS; fire-and-forget, no-op under `herdr-app check`.
+  stampDetailBeat(force = false) {
+    if (checking()) return;
+    const now = Date.now();
+    if (!force && now - this.lastBeatAt < BEAT_REFRESH_MS) return;
+    this.lastBeatAt = now;
+    try {
+      setShared(DETAIL_BEAT_KEY, now);
+    } catch {
+      // Shared store unavailable — ownership degrades to last-writer-wins.
+    }
   }
 
   isHiddenInLayout() {
@@ -359,10 +393,26 @@ export default class LLMon extends View {
   }
 
   tick(cx) {
+    // Keep the details-window heartbeat fresh first, so a config-change burst
+    // below can't starve it and hand poll ownership back to the sidebar.
+    if (this.isDetail()) this.stampDetailBeat();
+
     const rev = Number(shared("llmon.revision") ?? 0);
     if (rev !== this.lastRevision) {
       this.lastRevision = rev;
-      this.refreshNow(cx);
+      if (shouldAutoPoll({ isDetail: this.isDetail(), detailBeatAt: shared(DETAIL_BEAT_KEY) })) {
+        this.refreshNow(cx);
+      } else {
+        // A live details window owns polling. Still reload config so this
+        // instance renders — and later polls — with the current endpoints,
+        // without firing a second round of server checks.
+        cx.spawn(async () => {
+          try {
+            this.config = await loadConfig();
+            cx.notify();
+          } catch {}
+        });
+      }
       return;
     }
 
@@ -372,6 +422,13 @@ export default class LLMon extends View {
     if (this.isDetail() && this.activeTab === "logs") {
       const winNow = window();
       if (!winNow || winNow.visible) this.pullLogs(cx);
+    }
+
+    // Single-poller rule (pollsync.js): while a details overlay lives it owns
+    // the endpoint checks; this instance keeps rendering its last snapshot.
+    // A stale heartbeat (overlay closed uncleanly) resumes polling here.
+    if (!shouldAutoPoll({ isDetail: this.isDetail(), detailBeatAt: shared(DETAIL_BEAT_KEY) })) {
+      return;
     }
 
     if (this.paused || this.busy) return;

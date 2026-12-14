@@ -60,7 +60,7 @@ Ask your agent inside Herdr:
 
 - **Sidebar widget under `Agents`:** Shows provider badge (`OL`, `LM`, `LMB`, `LC`, `MLX`, `vLLM`, `OA`), model name, VRAM/memory size (color-emphasized at 14G+ / 24G+), one-click API unload (`×`), 2-click confirmation for local server process stops (`×` → `Stop?`), and `Clear` for unloading all when 2+ models are loaded.
 - **Collapsed rail mode (`< 160px` wide):** Compact loaded count + total VRAM indicator; clicking opens the detail window.
-- **Polling & auto-pause:** Cycles `3s` → `10s` → `⏸` (persisted via `localStorage`) and automatically pauses when the Herdr window or panel is hidden.
+- **Polling & auto-pause:** Cycles `3s` → `10s` → `⏸` (persisted via `localStorage`) and automatically pauses when the Herdr window or panel is hidden. The sidebar and the details window share a single poll loop — whichever instance is live owns it via a heartbeat in the shared store (a stale heartbeat hands ownership back automatically), so every endpoint is checked once per cycle instead of once per mounted instance.
 - **Floating Details & Endpoints window (`↗`, `Esc` to close):**
   - **Models tab:** Server status strip, loaded model cards (VRAM, GPU%, quantization, parameters, context length, TTL/pinned status/PID), `Copy ID` button, and individual or batch unload.
   - **Endpoints tab:** Toggle built-in servers on/off, customize ports/URLs/Bearer tokens, enable `POST /models/unload` for compatible OpenAI endpoints, test connectivity, or add custom local/remote endpoints.
