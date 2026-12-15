@@ -37,6 +37,27 @@ const EXPANDED_THRESHOLD = 160;
 const DEFAULT_INTERVAL_MS = 3000;
 const ALT_INTERVAL_MS = 10000;
 
+// Cross-view polling-preference channel: cycleInterval() in ANY instance writes
+// [intervalMs, paused] here and every tick adopts from it, so a details-window
+// toggle moves the sidebar within one second — and survives restarts. The array
+// payload keeps the write primitive-shaped on purpose.
+const POLL_RT_KEY = ["llmon", "poll-rt"].join(".");
+
+function safeSharedRead(key) {
+  try { return shared(key); } catch { return null; }
+}
+
+/** @param {unknown} raw @returns {{intervalMs?: number, paused?: boolean}} */
+function sanitizePollRuntime(raw) {
+  const out = {};
+  if (Array.isArray(raw)) {
+    const iv = Number(raw[0]);
+    if (iv === DEFAULT_INTERVAL_MS || iv === ALT_INTERVAL_MS) out.intervalMs = iv;
+    if (typeof raw[1] === "boolean") out.paused = raw[1];
+  }
+  return out;
+}
+
 function findNode(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -206,15 +227,20 @@ export default class LLMon extends View {
     }
 
     if (!checking() && !isDetail) {
+      // Shared-store runtime first (details-window changes broadcast there),
+      // localStorage fills the gaps as the pre-broadcast backup.
+      const rt = sanitizePollRuntime(safeSharedRead(POLL_RT_KEY));
+      let iv = rt.intervalMs;
+      let pz = rt.paused;
       try {
-        const savedInterval = Number(localStorage.getItem("llmon.intervalMs"));
-        if (savedInterval === DEFAULT_INTERVAL_MS || savedInterval === ALT_INTERVAL_MS) {
-          this.intervalMs = savedInterval;
+        if (iv == null) {
+          const savedInterval = Number(localStorage.getItem("llmon.intervalMs"));
+          if (savedInterval === DEFAULT_INTERVAL_MS || savedInterval === ALT_INTERVAL_MS) iv = savedInterval;
         }
-        if (localStorage.getItem("llmon.paused") === "true") {
-          this.paused = true;
-        }
+        if (pz == null && localStorage.getItem("llmon.paused") === "true") pz = true;
       } catch {}
+      if (iv != null) this.intervalMs = iv;
+      if (pz != null) this.paused = pz;
     }
 
     if (p?.snapshot) {
@@ -397,6 +423,10 @@ export default class LLMon extends View {
     // below can't starve it and hand poll ownership back to the sidebar.
     if (this.isDetail()) this.stampDetailBeat();
 
+    // Adopt interval/paused broadcast by another view before anything else —
+    // a details-window cycle must move the sidebar within one tick.
+    if (this.syncPollRuntime()) cx.notify();
+
     const rev = Number(shared("llmon.revision") ?? 0);
     if (rev !== this.lastRevision) {
       this.lastRevision = rev;
@@ -443,6 +473,16 @@ export default class LLMon extends View {
     });
   }
 
+  // Adopt polling preferences written by another view (details window). Ticks
+  // run at 1 Hz, so a change lands here within a second of any cycle.
+  syncPollRuntime() {
+    const rt = sanitizePollRuntime(safeSharedRead(POLL_RT_KEY));
+    let changed = false;
+    if (rt.intervalMs != null && rt.intervalMs !== this.intervalMs) { this.intervalMs = rt.intervalMs; changed = true; }
+    if (rt.paused != null && rt.paused !== this.paused) { this.paused = rt.paused; changed = true; }
+    return changed;
+  }
+
   cycleInterval(cx) {
     if (!this.paused && this.intervalMs === DEFAULT_INTERVAL_MS) {
       this.intervalMs = ALT_INTERVAL_MS;
@@ -454,11 +494,14 @@ export default class LLMon extends View {
       this.lastFetchAt = 0;
       this.refreshNow(cx);
     }
-    if (!checking() && !this.isDetail()) {
+    if (!checking()) {
+      // Persist from ANY instance — a details-window toggle used to be dropped —
+      // and broadcast so every mounted view adopts it on its next tick.
       try {
         localStorage.setItem("llmon.intervalMs", String(this.intervalMs));
         localStorage.setItem("llmon.paused", String(this.paused));
       } catch {}
+      try { setShared(POLL_RT_KEY, [this.intervalMs, this.paused]); } catch { /* store unavailable */ }
     }
     cx.notify();
   }
