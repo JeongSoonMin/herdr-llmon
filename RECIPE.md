@@ -1,6 +1,6 @@
 # LLMon
 
-A local LLM model monitor and unload panel that lives in Herdr's sidebar right below `Agents`, showing currently loaded models across Ollama, LM Studio, LM Studio Bionic, llama.cpp, and MLX/vLLM/OpenAI-compatible servers alongside a floating Details & Endpoints window.
+A sidebar panel that shows which local LLM models are loaded right now across Ollama, LM Studio, llama.cpp, MLX, vLLM and other OpenAI-compatible servers — and lets you free their memory without leaving Herdr. A floating window adds endpoint setup, per-model detail and live server logs.
 
 ![LLMon](preview.png)
 
