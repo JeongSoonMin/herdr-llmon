@@ -168,6 +168,10 @@ function makeModelItem(endpoint, fields) {
     unloadMethod: fields.unloadMethod ?? "none",
     unloadHint: fields.unloadHint ?? "",
     pid: typeof fields.pid === "number" ? fields.pid : null,
+    // Splash-style resident servers expose POST /v1/memory/release: the engine
+    // gives its weights back while idle and restores them on the next request,
+    // so offer a non-destructive release action instead of a process kill.
+    memoryRelease: Boolean(fields.memoryRelease),
   };
 }
 
@@ -422,6 +426,7 @@ async function pollOpenAi(endpoint, deps) {
       unloadable,
       unloadMethod,
       unloadHint,
+      memoryRelease: m.owned_by === "splash",
     });
   });
 }
@@ -634,4 +639,21 @@ export async function unloadModel(model, endpoint, deps = {}) {
     return await stopVerifiedLocalProcess(endpoint, deps);
   }
   throw new Error(`Endpoint does not support remote model unload (HTTP ${unloadRes.status || "error"})`);
+}
+
+// Splash-style resident servers expose POST /v1/memory/release: the engine gives
+// its weights back (only while no request is in service) and restores them
+// automatically on the next request — a non-destructive "unload" that keeps the
+// endpoint online, unlike stopping the server process.
+export async function releaseSplashMemory(endpoint, deps = {}) {
+  const headers = buildHeaders(endpoint, { "Content-Type": "application/json" });
+  const res = await fetchJson(
+    `${endpoint.url}/v1/memory/release`,
+    { method: "POST", headers, body: JSON.stringify({}) },
+    { ...deps, timeoutMs: deps.timeoutMs ?? 6000 }
+  );
+  if (!res.ok) {
+    throw new Error(`Memory release failed (HTTP ${res.status || "error"})`);
+  }
+  return res.json;
 }

@@ -1,8 +1,8 @@
 // Log-source discovery + tail fetching for the detail window's Logs tab.
 // Servers that write their own log files on disk (LM Studio, LM Studio Bionic,
-// Ollama) can be tailed live; llama.cpp / MLX / vLLM print to stdout and have
-// no file to follow. All IO goes through injectable deps (execFn/homeFn/
-// platform) so the module stays unit-testable under plain Node with stubs.
+// Ollama, Splash) can be tailed live; llama.cpp / MLX / vLLM print to stdout
+// and have no file to follow. All IO goes through injectable deps (execFn/
+// homeFn/platform) so the module stays unit-testable under plain Node with stubs.
 import { exec, home } from "herdr";
 
 /**
@@ -122,9 +122,9 @@ function compareKeys(a, b) {
 }
 
 // Returns [{ key, label, path }] — one entry per distinct log file location
-// with content: LM Studio / Bionic server-log dirs (newest file each) and the
-// Ollama server.log. `key` is stable across re-scans so a user's source choice
-// survives rotation into a newer dated file.
+// with content: LM Studio / Bionic server-log dirs (newest file each), the
+// Ollama server.log, and the Splash launchd log. `key` is stable across
+// re-scans so a user's source choice survives rotation into a newer dated file.
 /**
  * @param {any[]} endpoints
  * @param {LogDeps} [deps]
@@ -174,6 +174,23 @@ export async function discoverLogSources(endpoints, deps = {}) {
     try {
       const res = await execFn("test", ["-f", serverLog], { timeout: 2000 });
       if (res && res.code === 0) addSource(`ollama::${ep.id}`, ep.name || "Ollama", serverLog);
+    } catch {
+      // probe failed — treat as no log file
+    }
+  }
+
+  // Splash (launchd-managed resident server) redirects stdout/stderr to
+  // ~/.cache/splash/splash-m1.log. Splash speaks the OpenAI API, so attribute
+  // the log to enabled OpenAI-kind endpoints; the file only exists once a
+  // splash server has run here, so the probe itself is the gate. Keyed by
+  // endpoint id so pickActiveLogSourceKey auto-selects it while splash serves.
+  const splashLog = joinPath(homeDir, ".cache", "splash", "splash-m1.log");
+  for (const ep of enabled.filter((e) => e.kind === "openai")) {
+    if (pathsSeen.has(splashLog)) break;
+    const execFn = deps.execFn ?? exec;
+    try {
+      const res = await execFn("test", ["-f", splashLog], { timeout: 2000 });
+      if (res && res.code === 0) addSource(`openai::${ep.id}`, ep.name || "Splash", splashLog);
     } catch {
       // probe failed — treat as no log file
     }

@@ -26,7 +26,7 @@ import {
   normalizeEndpointUrl,
   saveConfig,
 } from "./config.js";
-import { formatRemaining, pollAllEndpoints, pollEndpoint, unloadModel } from "./providers.js";
+import { formatRemaining, pollAllEndpoints, pollEndpoint, releaseSplashMemory, unloadModel } from "./providers.js";
 import { LOG_REFRESH_MS, LOG_SCAN_MS, discoverLogSources, fetchLogTail, pickActiveLogSourceKey } from "./logs.js";
 import { planKeyRegistration, boundMarker } from "./keybind.js";
 import { DETAIL_BEAT_KEY, BEAT_REFRESH_MS, shouldAutoPoll } from "./pollsync.js";
@@ -173,6 +173,7 @@ export default class LLMon extends View {
     };
     this.busy = false;
     this.unloadingKeys = new Set();
+    this.releasingKeys = new Set();
     this.confirmStopUntil = new Map();
     this.unloadAllBusy = false;
     this.confirmUnloadAllUntil = 0;
@@ -579,6 +580,42 @@ export default class LLMon extends View {
         );
       } finally {
         this.unloadingKeys.delete(model.key);
+        cx.notify();
+      }
+    });
+  }
+
+  // Splash-style memory release (providers.js releaseSplashMemory): frees the
+  // resident weights while idle; the server restores them on the next request,
+  // so this is safe to run mid-conversation — unlike a process stop.
+  onReleaseMemory(cx, model) {
+    if (!model?.memoryRelease || this.releasingKeys.has(model.key)) return;
+    const endpoint = this.config.endpoints.find((e) => e.id === model.endpointId);
+    if (!endpoint) return;
+
+    this.releasingKeys.add(model.key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await releaseSplashMemory(endpoint, {
+          timeoutMs: 6000,
+          sleepFn: (ms) => cx.sleep(ms),
+        });
+        this.setFeedback(
+          cx,
+          "success",
+          res?.released
+            ? `Released ${model.displayName} weights — restored on the next request`
+            : `Release requested for ${model.displayName}`
+        );
+      } catch (err) {
+        this.setFeedback(
+          cx,
+          "error",
+          `Release failed (${model.displayName}): ${String(err?.message ?? err)}`
+        );
+      } finally {
+        this.releasingKeys.delete(model.key);
         cx.notify();
       }
     });
@@ -1003,6 +1040,7 @@ export default class LLMon extends View {
 
   renderSidebarModelRow(t, m, compact) {
     const unloading = this.unloadingKeys.has(m.key);
+    const releasing = this.releasingKeys.has(m.key);
     const confirmingStop =
       m.unloadMethod === "process" && Date.now() < (this.confirmStopUntil.get(m.key) ?? 0);
     const memBytes = m.vramBytes ?? m.sizeBytes;
@@ -1100,16 +1138,38 @@ export default class LLMon extends View {
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => this.onUnloadOne(cx, m))
               .child(unloading ? "…" : confirmingStop ? "Stop?" : "×")
-          : h_flex()
-              .w(18)
-              .h(18)
-              .flex_none()
-              .items_center()
-              .justify_center()
-              .text_size(11)
-              .text_color(t.dim)
-              .tooltip(m.unloadHint || "Unload not supported for this endpoint")
-              .child("–")
+          : m.memoryRelease
+            ? h_flex()
+                .id(`llmon-release-${m.key}`)
+                .w(18)
+                .h(18)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .text_size(10)
+                .font_semibold()
+                .text_color(releasing ? t.accent : t.dim)
+                .hover((s) => s.bg(t.selected).text_color(t.ansi2 ?? t.accent ?? t.foreground))
+                .cursor_pointer()
+                .tooltip(
+                  releasing
+                    ? "Releasing…"
+                    : "Release weights from memory — the server restores them on the next request"
+                )
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => this.onReleaseMemory(cx, m))
+                .child(releasing ? "…" : "R")
+            : h_flex()
+                .w(18)
+                .h(18)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .text_size(11)
+                .text_color(t.dim)
+                .tooltip(m.unloadHint || "Unload not supported for this endpoint")
+                .child("–")
       );
   }
 
@@ -1409,6 +1469,7 @@ export default class LLMon extends View {
           const confirmingStop =
             m.unloadMethod === "process" && Date.now() < (this.confirmStopUntil.get(m.key) ?? 0);
           const copied = this.copiedModelKey === m.key && Date.now() < this.copiedModelUntil;
+          const releasing = this.releasingKeys.has(m.key);
           const memBytes = m.vramBytes ?? m.sizeBytes;
           const metaParts = [];
           if (m.vramBytes) metaParts.push(`VRAM ${formatBytes(m.vramBytes)}`);
@@ -1542,6 +1603,25 @@ export default class LLMon extends View {
                         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                         .on_click((_e, cx) => this.onUnloadOne(cx, m))
                         .child(actionLabel)
+                    : m.memoryRelease
+                      ? h_flex()
+                          .id(`llmon-detail-release-${m.key}`)
+                          .h(26)
+                          .px(10)
+                          .flex_none()
+                          .items_center()
+                          .justify_center()
+                          .rounded(6)
+                          .bg(t.hover)
+                          .hover((s) => s.bg(t.selected))
+                          .cursor_pointer()
+                          .text_size(11)
+                          .font_medium()
+                          .text_color(t.foreground)
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                          .on_click((_e, cx) => this.onReleaseMemory(cx, m))
+                          .tooltip("Release weights from memory — the server restores them on the next request")
+                          .child(releasing ? "Releasing…" : "Release")
                     : div()
                         .px(8)
                         .text_size(11)

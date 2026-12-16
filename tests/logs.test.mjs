@@ -50,6 +50,11 @@ async function makeFixtureHome() {
   const ollamaDir = join(dir, ".ollama", "logs");
   await fs.mkdir(ollamaDir, { recursive: true });
   writeFileSync(join(ollamaDir, "server.log"), "[INFO] ollama up\n");
+
+  // Splash server log (launchd stdout/stderr redirect).
+  const splashDir = join(dir, ".cache", "splash");
+  await fs.mkdir(splashDir, { recursive: true });
+  writeFileSync(join(splashDir, "splash-m1.log"), "[INFO] splash up\n");
   return dir;
 }
 
@@ -130,6 +135,37 @@ test("newestLogFile falls back to dated-name order when ls fails", async () => {
   assert.ok(main.path.endsWith("2026-12-02.1.log")); // later date wins by name key
 });
 
+test("discoverLogSources finds the splash log for an enabled openai endpoint", async () => {
+  const dir = await makeFixtureHome();
+  const sources = await discoverLogSources(
+    [{ id: "openai-local", name: "MLX / vLLM", kind: "openai", enabled: true }],
+    homeDeps(dir)
+  );
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].key, "openai::openai-local");
+  assert.equal(sources[0].label, "MLX / vLLM");
+  assert.ok(sources[0].path.endsWith(join(".cache", "splash", "splash-m1.log")));
+});
+
+test("splash log is skipped without an openai endpoint or the log file", async () => {
+  const dir = await makeFixtureHome();
+  // a stdout-only kind (llama.cpp) never attributes the splash log
+  assert.deepEqual(
+    await discoverLogSources([{ id: "lc", kind: "llamacpp", enabled: true }], homeDeps(dir)),
+    []
+  );
+  // openai endpoint but no splash log file on disk
+  const { rm } = await import("node:fs/promises");
+  await rm(join(dir, ".cache"), { recursive: true, force: true });
+  assert.deepEqual(
+    await discoverLogSources(
+      [{ id: "openai-local", kind: "openai", enabled: true }],
+      homeDeps(dir)
+    ),
+    []
+  );
+});
+
 // --- active-server default pick ---------------------------------------------------
 
 test("pickActiveLogSourceKey matches an ollama endpoint by id", async () => {
@@ -141,6 +177,23 @@ test("pickActiveLogSourceKey matches an ollama endpoint by id", async () => {
     { endpointId: "ollama", kind: "ollama", online: true, models: [{ modelId: "llama3" }] },
   ]);
   assert.equal(picked, `ollama::ollama`); // key embedded with the endpoint id (ENDPOINTS[2])
+});
+
+test("pickActiveLogSourceKey picks the splash log while the openai endpoint serves", async () => {
+  const dir = await makeFixtureHome();
+  const sources = await discoverLogSources(
+    [{ id: "openai-local", name: "MLX / vLLM", kind: "openai", enabled: true }],
+    homeDeps(dir)
+  );
+  const picked = await pickActiveLogSourceKey(sources, [
+    {
+      endpointId: "openai-local",
+      kind: "openai",
+      online: true,
+      models: [{ modelId: "qwen4-35b-a3b" }],
+    },
+  ]);
+  assert.equal(picked, "openai::openai-local");
 });
 
 test("pickActiveLogSourceKey prefers the root whose log was written last", async () => {
