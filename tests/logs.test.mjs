@@ -19,6 +19,7 @@ const { exec: stubExec } = await import("./runtime-stub.mjs");
 const {
   LOG_MAX_LINES,
   splitLogLines,
+  stripAnsi,
   logFileSortKey,
   discoverLogSources,
   fetchLogTail,
@@ -74,6 +75,28 @@ test("splitLogLines trims one trailing newline and splits CRLF", () => {
   assert.deepEqual(splitLogLines("a\n"), ["a"]);
   assert.deepEqual(splitLogLines("a\r\nb"), ["a", "b"]);
   assert.deepEqual(splitLogLines("a\n\n"), ["a", ""]);
+});
+
+test("stripAnsi removes SGR colours, cursor/erase CSI and OSC sequences", () => {
+  assert.equal(stripAnsi("\x1b[32mINFO\x1b[0m server started"), "INFO server started");
+  assert.equal(stripAnsi("\x1b[1;33mWARN\x1b[0m \x1b[4mcareful\x1b[24m"), "WARN careful");
+  // \r is log content, not an escape — it stays.
+  assert.equal(stripAnsi("\x1b[2K\x1b[1G\rline reset"), "\rline reset");
+  assert.equal(stripAnsi("\x1b]0;LM Studio\x07title gone"), "title gone");
+  assert.equal(stripAnsi("\x1b[?25lhidden cursor\x1b[?25h"), "hidden cursor");
+  assert.equal(stripAnsi("plain \x1b[38;5;208morange\x1b[m text"), "plain orange text");
+  assert.equal(stripAnsi("no escapes here"), "no escapes here");
+  assert.equal(stripAnsi(null), "");
+  assert.equal(stripAnsi(undefined), "");
+});
+
+test("splitLogLines strips ANSI before splitting (data-layer cleaning)", () => {
+  assert.deepEqual(
+    splitLogLines("\x1b[32m[INFO]\x1b[0m loaded model\n\x1b[31m[ERR]\x1b[0m failed\r\nnext line"),
+    ["[INFO] loaded model", "[ERR] failed", "next line"],
+  );
+  // A line that was purely escape sequences becomes empty but keeps its slot.
+  assert.deepEqual(splitLogLines("\x1b[32m\x1b[0m\nreal"), ["", "real"]);
 });
 
 test("logFileSortKey parses LM Studio dated names only", () => {

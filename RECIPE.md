@@ -37,6 +37,7 @@ A sidebar panel that shows which local LLM models are loaded right now across Ol
 
 ## Watch out
 
+- **Platform split:** HTTP polling and API unloads work everywhere; the verified local-process `SIGTERM` path needs `lsof`/`ps` (macOS/Linux — on Windows the probe fails and the stop option just never appears), and the Logs tab's `find`/`ls`/`tail` discovery is explicitly disabled on Windows (`logs.js` returns no sources). The 2.5 s fetch timeout is a race, not an abort — the runtime `fetch` cannot cancel, so unreachable endpoints keep their sockets until the OS timeout.
 - Never edit shipped layouts directly; edit the user's active personal layout in place (or clone first if currently on a shipped layout).
 - `checking()` is guarded in `init()`, `loadConfig()`, and `saveConfig()` so `herdr-app check` does not perform network requests, write config files, or start timers.
 - Note that `cmd-shift-l` is bound by default to `layout.switch` in Herdr, so `llmon` uses `cmd-shift-o`.

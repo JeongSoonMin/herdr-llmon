@@ -24,6 +24,19 @@ export const LOG_MAX_LINES = 400; // lines kept and shown per tail
 export const LOG_REFRESH_MS = 1500; // live-tail cadence while the Logs tab is open
 export const LOG_SCAN_MS = 15000; // sources are re-discovered at most every N ms
 
+// ANSI escape cleaning for tailed logs: LLM servers write colour codes (SGR),
+// cursor moves and OSC title/hyperlink sequences into their log files, and the
+// plain-text Lines pane would render them as mojibake. Three-way pattern:
+// OSC (terminated by BEL or ST — spaces allowed in the payload), CSI
+// (parameters + intermediates + final byte), and other 2-char Fe escapes.
+// Carriage returns are content, not escapes, and stay.
+const ANSI_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+/** Removes every ANSI escape sequence from log text. */
+export function stripAnsi(text) {
+  return String(text ?? "").replace(ANSI_RE, "");
+}
+
 /** @param {...string} parts */
 function joinPath(...parts) {
   return parts
@@ -47,7 +60,10 @@ export function logFileSortKey(path) {
 
 /** @param {string} text @returns {string[]} */
 export function splitLogLines(text) {
-  const s = String(text ?? "");
+  // Stripped at the data layer so every consumer (the Lines pane, future copy
+  // actions) sees plain text — the pane renders raw strings, and a server's
+  // colour codes would show up as escape mojibake.
+  const s = stripAnsi(text);
   if (!s) return [];
   const body = s.endsWith("\n") ? s.slice(0, -1) : s;
   return body.split(/\r?\n/);

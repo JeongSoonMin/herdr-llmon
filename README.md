@@ -18,6 +18,13 @@ Displays currently loaded local LLM models (from **Ollama**, **LM Studio**, **LM
 
 Custom endpoints (different ports, LAN hosts, Bearer tokens) can be added, edited, toggled, and tested directly in the floating **Endpoints** tab (`↗`).
 
+## Platform Support
+
+- **HTTP polling & API unload:** all platforms — anywhere the server is reachable.
+- **Verified local process stop (`SIGTERM`):** macOS/Linux only. Detection uses `lsof` + `ps`; on Windows the probe fails and the stop option simply does not appear (HTTP unload still works).
+- **Logs tab:** macOS/Linux only. Tail discovery needs the `find`/`ls`/`tail` toolchain and is explicitly disabled on Windows (the tab shows the empty state).
+- **Timeouts:** endpoint fetches race a 2.5 s task timer, but the runtime `fetch` cannot abort — an unreachable host's request keeps its socket until the OS timeout. With several dead endpoints, transient socket pile-up during polling is expected, not a leak in the mod.
+
 ## Quick Install (via Herdr Agent)
 
 Ask your agent inside Herdr:
