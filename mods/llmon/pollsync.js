@@ -10,7 +10,9 @@
 // sidebar takes over — self-healing even if close() never ran.
 export const DETAIL_BEAT_KEY = "llmon.detail.beat";
 // How often the details instance re-stamps its heartbeat (it ticks every second).
-export const BEAT_REFRESH_MS = 5000;
+// setShared re-renders every mod, so this stays deliberately relaxed — the stale
+// threshold below keeps a comfortable margin (≥1.5×) over it.
+export const BEAT_REFRESH_MS = 8000;
 // A beat older than this means the details window is gone (closed uncleanly,
 // crashed, or destroyed without close()); other instances then resume polling.
 export const BEAT_STALE_MS = 15000;

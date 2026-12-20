@@ -319,7 +319,7 @@ export default class LLMon extends View {
     // Fire-and-forget: never throws, guarded by a localStorage flag.
     ensureKeyBinding();
 
-    this.lastRevision = Number(shared("llmon.revision") ?? 0);
+    this.lastRevision = Number(safeSharedRead("llmon.revision") ?? 0);
     this.bootstrap(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
@@ -421,17 +421,26 @@ export default class LLMon extends View {
 
   tick(cx) {
     // Keep the details-window heartbeat fresh first, so a config-change burst
-    // below can't starve it and hand poll ownership back to the sidebar.
-    if (this.isDetail()) this.stampDetailBeat();
+    // below can't starve it and hand poll ownership back to the sidebar — but
+    // only while this instance can actually poll. A detail window that is
+    // hidden (other Space, minimized, display sleep) or paused keeps stamping
+    // would freeze the whole app out of polling: the sidebar yields to the
+    // beat, sleeps like the detail does, and the data on screen goes stale
+    // with no owner. Not stamping lets a pollable instance take over, and the
+    // detail re-claims on its first pollable tick.
+    if (this.isDetail() && !this.paused) {
+      const beatWin = window();
+      if (!beatWin || beatWin.visible !== false) this.stampDetailBeat();
+    }
 
     // Adopt interval/paused broadcast by another view before anything else —
     // a details-window cycle must move the sidebar within one tick.
     if (this.syncPollRuntime()) cx.notify();
 
-    const rev = Number(shared("llmon.revision") ?? 0);
+    const rev = Number(safeSharedRead("llmon.revision") ?? 0);
     if (rev !== this.lastRevision) {
       this.lastRevision = rev;
-      if (shouldAutoPoll({ isDetail: this.isDetail(), detailBeatAt: shared(DETAIL_BEAT_KEY) })) {
+      if (shouldAutoPoll({ isDetail: this.isDetail(), detailBeatAt: safeSharedRead(DETAIL_BEAT_KEY) })) {
         this.refreshNow(cx);
       } else {
         // A live details window owns polling. Still reload config so this
@@ -458,7 +467,7 @@ export default class LLMon extends View {
     // Single-poller rule (pollsync.js): while a details overlay lives it owns
     // the endpoint checks; this instance keeps rendering its last snapshot.
     // A stale heartbeat (overlay closed uncleanly) resumes polling here.
-    if (!shouldAutoPoll({ isDetail: this.isDetail(), detailBeatAt: shared(DETAIL_BEAT_KEY) })) {
+    if (!shouldAutoPoll({ isDetail: this.isDetail(), detailBeatAt: safeSharedRead(DETAIL_BEAT_KEY) })) {
       return;
     }
 
@@ -569,7 +578,7 @@ export default class LLMon extends View {
           sleepFn: (ms) => cx.sleep(ms),
         });
         bumpRevision();
-        this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+        this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
         await this.runPoll(cx);
         this.setFeedback(cx, "success", `Unloaded ${model.displayName}`);
       } catch (err) {
@@ -665,7 +674,7 @@ export default class LLMon extends View {
           }
         }
         bumpRevision();
-        this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+        this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
         await this.runPoll(cx);
         if (failCount === 0) {
           this.setFeedback(cx, "success", `Unloaded ${okCount} model(s)`);
@@ -789,7 +798,7 @@ export default class LLMon extends View {
         this.setFeedback(cx, "error", `Save failed: ${err?.message ?? err}`);
         return;
       }
-      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
       this.editingEndpointId = null;
       this.formError = null;
       await this.runPoll(cx);
@@ -808,7 +817,7 @@ export default class LLMon extends View {
         this.setFeedback(cx, "error", `Save failed: ${err?.message ?? err}`);
         return;
       }
-      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
       await this.runPoll(cx);
     });
   }
@@ -824,7 +833,7 @@ export default class LLMon extends View {
         this.setFeedback(cx, "error", `Save failed: ${err?.message ?? err}`);
         return;
       }
-      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
       await this.runPoll(cx);
       this.setFeedback(cx, "info", `Removed "${ep.name}"`);
     });
@@ -877,7 +886,7 @@ export default class LLMon extends View {
         this.setFeedback(cx, "error", `Reset failed: ${err?.message ?? err}`);
         return;
       }
-      this.lastRevision = Number(shared("llmon.revision") ?? this.lastRevision);
+      this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
       this.testResultById = {};
       await this.runPoll(cx);
       this.setFeedback(cx, "info", "Reset endpoints to defaults");

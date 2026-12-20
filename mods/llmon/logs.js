@@ -93,7 +93,7 @@ async function newestLogFile(paths, deps) {
   if (!paths.length) return null;
   const execFn = deps.execFn ?? exec;
   try {
-    const res = await execFn("ls", ["-t", ...paths], { timeout: 3000 });
+    const res = await execFn("ls", ["-t", "--", ...paths], { timeout: 3000 });
     const sorted = stdoutLines(res?.code === 0 ? res : null);
     if (sorted.length) return sorted[0];
   } catch {
