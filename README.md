@@ -4,7 +4,9 @@ Local LLM model monitor & unload sidebar mod for [Herdr](https://herdr.dev).
 
 Displays currently loaded local LLM models (from **Ollama**, **LM Studio**, **LM Studio Bionic**, **llama.cpp**, **MLX / vLLM / OpenAI-compatible** servers, plus any custom endpoints) in the Herdr sidebar right below **Agents**, with one-click individual/batch **Unload** and a floating **Details & Endpoints** window (`↗`).
 
-![LLMon](preview.png)
+![LLMon intro card](preview.png)
+
+*The image above is the intro card — headline, feature pills and a live screenshot — and the preview the Herdr gallery shows.*
 
 ## Supported Backends
 
