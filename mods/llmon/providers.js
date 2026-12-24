@@ -468,6 +468,306 @@ export async function pollEndpoint(endpoint, deps = {}) {
   }
 }
 
+// --- Available (not necessarily loaded) model catalog ------------------------
+// Distinct from poll*: poll* reports only models currently in memory, while
+// the catalog lists every model a server knows about (downloaded / discovered
+// / listed) so the details window can let the user load — or switch to —
+// another model. Loadability is per backend: Ollama, LM Studio and the
+// llama.cpp router have explicit load APIs; plain OpenAI-compatible servers
+// only list models and decide loading themselves (JIT), so they stay read-only.
+
+function makeAvailableItem(endpoint, fields) {
+  const meta = PROVIDER_META[endpoint.kind] ?? PROVIDER_META.openai;
+  return {
+    key: `${endpoint.id}::${fields.modelId}`,
+    endpointId: endpoint.id,
+    endpointName: endpoint.name,
+    endpointUrl: endpoint.url,
+    kind: endpoint.kind,
+    badge: fields.badge || endpoint.badge || meta.badge,
+    modelId: fields.modelId,
+    displayName: fields.displayName ?? fields.modelId,
+    sizeBytes: typeof fields.sizeBytes === "number" && Number.isFinite(fields.sizeBytes) ? fields.sizeBytes : null,
+    quant: fields.quant ?? null,
+    params: fields.params ?? null,
+    contextLength: typeof fields.contextLength === "number" && Number.isFinite(fields.contextLength) ? fields.contextLength : null,
+    modelType: fields.modelType ?? null,
+    loaded: Boolean(fields.loaded),
+    status: fields.status ?? (fields.loaded ? "loaded" : "unloaded"),
+    loadable: Boolean(fields.loadable),
+    loadHint: fields.loadHint ?? "",
+  };
+}
+
+async function fetchAvailableOllama(endpoint, deps) {
+  const tags = await fetchJson(`${endpoint.url}/api/tags`, { headers: buildHeaders(endpoint) }, deps);
+  if (!tags.ok) throw new Error(`HTTP ${tags.status}`);
+  if (!tags.json || !Array.isArray(tags.json.models)) throw new Error("Unexpected /api/tags response");
+  // Best-effort: mark which catalog entries are already in memory.
+  let loadedIds = new Set();
+  try {
+    const ps = await fetchJson(`${endpoint.url}/api/ps`, { headers: buildHeaders(endpoint) }, deps);
+    if (ps.ok && Array.isArray(ps.json?.models)) {
+      loadedIds = new Set(ps.json.models.map((m) => String(m?.name ?? m?.model ?? "")));
+    }
+  } catch {}
+  return tags.json.models
+    .filter((m) => m && (m.name || m.model))
+    .map((m) => {
+      const modelId = String(m.name ?? m.model);
+      const loaded = loadedIds.has(modelId);
+      return makeAvailableItem(endpoint, {
+        modelId,
+        displayName: modelId,
+        sizeBytes: typeof m.size === "number" ? m.size : null,
+        quant: m.details?.quantization_level ?? null,
+        params: m.details?.parameter_size ?? null,
+        loaded,
+        loadable: !loaded,
+        loadHint: loaded ? "Already loaded" : "Load via Ollama API (empty /api/generate)",
+      });
+    });
+}
+
+async function fetchAvailableLmStudio(endpoint, deps) {
+  const headers = buildHeaders(endpoint);
+  const local = isLocalUrl(endpoint.url);
+  const v1 = await fetchJson(`${endpoint.url}/api/v1/models`, { headers }, deps);
+  if (v1.ok && v1.json && Array.isArray(v1.json.models)) {
+    return v1.json.models
+      .filter((m) => m && typeof m.key === "string")
+      .map((m) => {
+        const loaded = Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0;
+        return makeAvailableItem(endpoint, {
+          modelId: m.key,
+          displayName: m.display_name || m.key,
+          sizeBytes: typeof m.size_bytes === "number" ? m.size_bytes : null,
+          quant: typeof m.quantization === "string" ? m.quantization : (m.quantization?.name ?? null),
+          params: m.params_string ?? null,
+          contextLength: typeof m.max_context_length === "number" ? m.max_context_length : null,
+          modelType: m.type ?? null,
+          loaded,
+          loadable: !loaded,
+          loadHint: loaded ? "Already loaded" : "Load via LM Studio v1 API",
+        });
+      });
+  }
+  if (v1.status === 401 || v1.status === 403) throw new Error(`Authentication failed (HTTP ${v1.status})`);
+
+  const v0 = await fetchJson(`${endpoint.url}/api/v0/models`, { headers }, deps);
+  if (v0.ok && v0.json && Array.isArray(v0.json.data)) {
+    return v0.json.data
+      .filter((m) => m && typeof m.id === "string")
+      .map((m) => {
+        const loaded = (Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0) || m.state === "loaded";
+        return makeAvailableItem(endpoint, {
+          modelId: m.id,
+          displayName: m.id,
+          quant: typeof m.quantization === "string" ? m.quantization : null,
+          contextLength: typeof m.max_context_length === "number" ? m.max_context_length : null,
+          modelType: m.type ?? null,
+          loaded,
+          loadable: !loaded && local,
+          loadHint: loaded
+            ? "Already loaded"
+            : local
+              ? "Load via LM Studio CLI (lms load)"
+              : "LM Studio v0 requires a local server to load models",
+        });
+      });
+  }
+
+  const openai = await fetchJson(`${endpoint.url}/v1/models`, { headers }, deps);
+  if (openai.ok && openai.json && Array.isArray(openai.json.data)) {
+    return openai.json.data
+      .filter((m) => m && typeof m.id === "string")
+      .map((m) =>
+        makeAvailableItem(endpoint, {
+          modelId: m.id,
+          displayName: m.id,
+          loaded: true,
+          status: "listed",
+          loadable: false,
+          loadHint: "OpenAI-compatible list has no load API",
+        })
+      );
+  }
+  throw new Error(`HTTP ${v1.status || v0.status || openai.status || "error"}`);
+}
+
+async function fetchAvailableLlamaCpp(endpoint, deps) {
+  const headers = buildHeaders(endpoint);
+  let res = await fetchJson(`${endpoint.url}/models`, { headers }, deps);
+  if (res.status === 404) res = await fetchJson(`${endpoint.url}/v1/models`, { headers }, deps);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const rawList = Array.isArray(res.json?.data)
+    ? res.json.data
+    : Array.isArray(res.json?.models)
+      ? res.json.models
+      : null;
+  if (!rawList || !rawList.every(isValidModelObject)) throw new Error("Not a llama.cpp models JSON endpoint");
+
+  const hasRouterStatus = rawList.some((m) => m.status !== undefined);
+  if (!hasRouterStatus) {
+    // Single-model server: the listed model is the one it was started with;
+    // there is no catalog to switch between without restarting the process.
+    return rawList.map((m) => {
+      const id = String(m.id ?? m.model);
+      return makeAvailableItem(endpoint, {
+        modelId: id,
+        displayName: id,
+        loaded: true,
+        loadable: false,
+        loadHint: "Single-model server — restart with a different -m to switch",
+      });
+    });
+  }
+  return rawList.map((m) => {
+    const id = String(m.id ?? m.model);
+    const st = typeof m.status === "string" ? m.status : m.status?.value;
+    const loaded = st === "loaded" || st === "loading";
+    return makeAvailableItem(endpoint, {
+      modelId: id,
+      displayName: m.name || id,
+      status: typeof st === "string" ? st : "unknown",
+      loaded,
+      loadable: st === "unloaded",
+      loadHint: loaded ? "Already loaded" : "Load via llama-server router (/models/load)",
+    });
+  });
+}
+
+async function fetchAvailableOpenAi(endpoint, deps) {
+  const res = await fetchJson(`${endpoint.url}/v1/models`, { headers: buildHeaders(endpoint) }, deps);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const rawList = Array.isArray(res.json?.data) ? res.json.data : null;
+  if (!rawList || !rawList.every(isValidModelObject)) throw new Error("Unexpected /v1/models response");
+  return rawList.map((m) => {
+    const id = String(m.id ?? m.model);
+    return makeAvailableItem(endpoint, {
+      modelId: id,
+      displayName: id,
+      loaded: true,
+      status: "listed",
+      loadable: false,
+      loadHint: "No load API for this endpoint — the server decides what to load (JIT)",
+    });
+  });
+}
+
+export async function fetchAvailableEndpoint(endpoint, deps = {}) {
+  const startedAt = Date.now();
+  try {
+    let models = [];
+    if (endpoint.kind === "ollama") models = await fetchAvailableOllama(endpoint, deps);
+    else if (endpoint.kind === "lmstudio") models = await fetchAvailableLmStudio(endpoint, deps);
+    else if (endpoint.kind === "llamacpp") models = await fetchAvailableLlamaCpp(endpoint, deps);
+    else models = await fetchAvailableOpenAi(endpoint, deps);
+    return {
+      endpointId: endpoint.id,
+      name: endpoint.name,
+      kind: endpoint.kind,
+      url: endpoint.url,
+      online: true,
+      models,
+      error: null,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    return {
+      endpointId: endpoint.id,
+      name: endpoint.name,
+      kind: endpoint.kind,
+      url: endpoint.url,
+      online: false,
+      models: [],
+      error: String(err?.message ?? err ?? "Unavailable"),
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+}
+
+export async function fetchAvailableModels(endpoints, deps = {}) {
+  const enabled = (endpoints ?? []).filter((e) => e.enabled);
+  const statuses = await Promise.all(enabled.map((ep) => fetchAvailableEndpoint(ep, deps)));
+  const models = [];
+  for (const st of statuses) models.push(...st.models);
+  return { statuses, models, enabledCount: enabled.length, sampledAt: Date.now() };
+}
+
+export async function loadModel(available, endpoint, deps = {}) {
+  if (available?.loadable === false) {
+    throw new Error(`Model is not loadable from this endpoint: ${available?.displayName ?? available?.modelId ?? "unknown"}`);
+  }
+  const execFn = deps.execFn ?? exec;
+  const homeFn = deps.homeFn ?? home;
+  const headers = buildHeaders(endpoint, { "Content-Type": "application/json" });
+  const local = isLocalUrl(endpoint.url);
+  const modelId = available.modelId;
+
+  if (endpoint.kind === "ollama") {
+    // Empty-prompt /api/generate preloads the model; keep_alive -1 pins it.
+    const res = await fetchJson(
+      `${endpoint.url}/api/generate`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: modelId, prompt: "", keep_alive: -1, stream: false }),
+      },
+      { ...deps, timeoutMs: deps.timeoutMs ?? 60000 }
+    ).catch((err) => ({ ok: false, status: 0, error: err }));
+    if (res.ok) return { method: "api", detail: "ollama/generate" };
+    throw new Error(`Ollama load failed (HTTP ${res.status || "error"})`);
+  }
+
+  if (endpoint.kind === "lmstudio") {
+    const v1 = await fetchJson(
+      `${endpoint.url}/api/v1/models/load`,
+      { method: "POST", headers, body: JSON.stringify({ model: modelId }) },
+      { ...deps, timeoutMs: deps.timeoutMs ?? 60000 }
+    ).catch((err) => ({ ok: false, status: 0, error: err }));
+    if (v1.ok) return { method: "api", detail: "lmstudio/v1" };
+    if (local && (v1.status === 0 || v1.status === 404 || v1.status === 405 || v1.status === 501)) {
+      const port = getPortFromUrl(endpoint.url);
+      const lmsArgs =
+        port && port !== 1234
+          ? ["load", modelId, "--host", `127.0.0.1:${port}`]
+          : ["load", modelId];
+      const lmsHome = `${homeFn()}/.lmstudio/bin/lms`;
+      try {
+        await execFirstAvailable(
+          ["lms", lmsHome, "/opt/homebrew/bin/lms", "/usr/local/bin/lms"],
+          lmsArgs,
+          execFn
+        );
+        return { method: "cli", detail: "lms load" };
+      } catch (cliErr) {
+        throw new Error(
+          `LM Studio load failed on port ${port ?? "unknown"} (HTTP ${v1.status || "error"}, CLI: ${String(cliErr?.message ?? cliErr)})`
+        );
+      }
+    }
+    throw new Error(`LM Studio load failed (HTTP ${v1.status || "error"})`);
+  }
+
+  if (endpoint.kind === "llamacpp") {
+    const res = await fetchJson(
+      `${endpoint.url}/models/load`,
+      { method: "POST", headers, body: JSON.stringify({ model: modelId }) },
+      { ...deps, timeoutMs: deps.timeoutMs ?? 60000 }
+    ).catch((err) => ({ ok: false, status: 0, error: err }));
+    if (res.ok) return { method: "api", detail: "llamacpp/load" };
+    if (local && (res.status === 0 || res.status === 404 || res.status === 405 || res.status === 501)) {
+      throw new Error("llama-server does not expose /models/load — it is not running in router mode");
+    }
+    throw new Error(`llama.cpp load failed (HTTP ${res.status || "error"})`);
+  }
+
+  throw new Error(
+    `Endpoint does not support model loading (${endpoint.name}): ${available?.loadHint || "no load API"}`
+  );
+}
+
 export async function pollAllEndpoints(endpoints, deps = {}) {
   const enabled = (endpoints ?? []).filter((e) => e.enabled);
   const statuses = await Promise.all(enabled.map((ep) => pollEndpoint(ep, deps)));

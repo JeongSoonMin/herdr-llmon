@@ -26,7 +26,7 @@ import {
   normalizeEndpointUrl,
   saveConfig,
 } from "./config.js";
-import { formatRemaining, pollAllEndpoints, pollEndpoint, releaseSplashMemory, unloadModel } from "./providers.js";
+import { fetchAvailableModels, formatRemaining, loadModel, pollAllEndpoints, pollEndpoint, releaseSplashMemory, unloadModel } from "./providers.js";
 import { LOG_REFRESH_MS, LOG_SCAN_MS, discoverLogSources, fetchLogTail, pickActiveLogSourceKey } from "./logs.js";
 import { planKeyRegistration, boundMarker } from "./keybind.js";
 import { DETAIL_BEAT_KEY, BEAT_REFRESH_MS, shouldAutoPoll } from "./pollsync.js";
@@ -190,6 +190,15 @@ export default class LLMon extends View {
     this.feedback = null;
     this.feedbackUntil = 0;
 
+    // Available-models catalog state (detail window only): fetched on demand,
+    // not on the poll loop, so opening the details window costs one extra
+    // catalog request per enabled endpoint instead of one per cycle.
+    this.available = { statuses: [], models: [], enabledCount: 0, sampledAt: 0 };
+    this.availableBusy = false;
+    this.availableFetchedAt = 0;
+    this.availableLoadingKeys = new Set();
+    this.confirmSwitchUntil = new Map();
+
     // Endpoint editor state (detail window only)
     this.editingEndpointId = null; // null = closed, "__new__" = creating, else endpoint.id
     this.formKind = "ollama";
@@ -352,6 +361,7 @@ export default class LLMon extends View {
       } else {
         cx.notify();
       }
+      if (this.isDetail()) this.refreshAvailable(cx, true);
     });
   }
 
@@ -580,6 +590,7 @@ export default class LLMon extends View {
         bumpRevision();
         this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
         await this.runPoll(cx);
+        if (this.isDetail()) this.refreshAvailable(cx, true);
         this.setFeedback(cx, "success", `Unloaded ${model.displayName}`);
       } catch (err) {
         this.setFeedback(
@@ -625,6 +636,78 @@ export default class LLMon extends View {
         );
       } finally {
         this.releasingKeys.delete(model.key);
+        cx.notify();
+      }
+    });
+  }
+
+  refreshAvailable(cx, force = false) {
+    if (!this.isDetail() || this.availableBusy || checking()) return;
+    if (!force && Date.now() - this.availableFetchedAt < 15000) return;
+    this.availableBusy = true;
+    this.availableFetchedAt = Date.now();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        this.available = await fetchAvailableModels(this.config.endpoints, {
+          timeoutMs: 2500,
+          sleepFn: (ms) => cx.sleep(ms),
+        });
+      } catch {
+        // Catalog failures stay visible via per-endpoint status errors in
+        // the Available section; never break the loaded-models view.
+      } finally {
+        this.availableBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // Load an available model into memory. When the endpoint already has a
+  // loaded model, the first click arms a two-step confirm: the second click
+  // unloads whatever is currently loaded on that endpoint, then loads the
+  // target — i.e. a switch, not an accumulation of warm models.
+  onLoadAvailable(cx, avail) {
+    if (!avail?.loadable || this.availableLoadingKeys.has(avail.key)) return;
+    const endpoint = this.config.endpoints.find((e) => e.id === avail.endpointId);
+    if (!endpoint) return;
+    const loadedOnEndpoint = this.poll.models.filter((m) => m.endpointId === avail.endpointId);
+    const switching = loadedOnEndpoint.length > 0;
+
+    if (switching && Date.now() >= (this.confirmSwitchUntil.get(avail.key) ?? 0)) {
+      const until = Date.now() + 3200;
+      this.confirmSwitchUntil.set(avail.key, until);
+      cx.notify();
+      cx.spawn(async (cx) => {
+        await cx.sleep(3250);
+        if (this.confirmSwitchUntil.get(avail.key) === until) {
+          this.confirmSwitchUntil.delete(avail.key);
+          cx.notify();
+        }
+      });
+      return;
+    }
+    this.confirmSwitchUntil.delete(avail.key);
+
+    this.availableLoadingKeys.add(avail.key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (switching) {
+          for (const m of loadedOnEndpoint) {
+            await unloadModel(m, endpoint, { timeoutMs: 6000, sleepFn: (ms) => cx.sleep(ms) });
+          }
+        }
+        await loadModel(avail, endpoint, { timeoutMs: 60000, sleepFn: (ms) => cx.sleep(ms) });
+        bumpRevision();
+        this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
+        await this.runPoll(cx);
+        this.refreshAvailable(cx, true);
+        this.setFeedback(cx, "success", switching ? `Switched to ${avail.displayName}` : `Loaded ${avail.displayName}`);
+      } catch (err) {
+        this.setFeedback(cx, "error", `Load failed (${avail.displayName}): ${String(err?.message ?? err)}`);
+      } finally {
+        this.availableLoadingKeys.delete(avail.key);
         cx.notify();
       }
     });
@@ -676,6 +759,7 @@ export default class LLMon extends View {
         bumpRevision();
         this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
         await this.runPoll(cx);
+        if (this.isDetail()) this.refreshAvailable(cx, true);
         if (failCount === 0) {
           this.setFeedback(cx, "success", `Unloaded ${okCount} model(s)`);
         } else {
@@ -1666,7 +1750,206 @@ export default class LLMon extends View {
             ),
         ];
 
-    return [statusStrip, toolbar, ...cards];
+    return [statusStrip, toolbar, ...cards, ...this.renderAvailableModels(t)];
+  }
+
+  renderAvailableModels(t) {
+    const models = [...(this.available.models ?? [])].sort(
+      (a, b) => Number(a.loaded) - Number(b.loaded) || String(a.displayName).localeCompare(String(b.displayName))
+    );
+    const unloadedCount = models.filter((m) => !m.loaded && m.loadable).length;
+    const header = h_flex()
+      .items_center()
+      .justify_between()
+      .pt(4)
+      .child(
+        div()
+          .text_size(11.5)
+          .font_medium()
+          .text_color(t.dim)
+          .child(
+            this.availableBusy && !this.available.sampledAt
+              ? "Available Models — checking…"
+              : `Available Models (${models.length})${unloadedCount ? ` · ${unloadedCount} loadable` : ""}`
+          )
+      )
+      .child(
+        this.actionButton(
+          t,
+          "llmon-available-refresh",
+          this.availableBusy ? "·" : "↻",
+          "Refresh available models",
+          (_e, cx) => this.refreshAvailable(cx, true)
+        )
+      );
+
+    if (!models.length) {
+      const errors = (this.available.statuses ?? []).filter((s) => !s.online).map((s) => `${s.name}: ${s.error}`);
+      return [
+        header,
+        v_flex()
+          .p(16)
+          .gap(6)
+          .items_center()
+          .rounded(8)
+          .bg(t.surface ?? t.hover)
+          .child(
+            div()
+              .text_size(12)
+              .font_medium()
+              .text_color(t.muted)
+              .child(
+                this.availableBusy && !this.available.sampledAt
+                  ? "Checking model catalogs…"
+                  : "No available models found"
+              )
+          )
+          .when(errors.length > 0, (el) =>
+            el.child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .truncate()
+                .child(errors.join("  ·  "))
+            )
+          )
+          .when(!errors.length && this.available.sampledAt, (el) =>
+            el.child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child("Endpoints did not report a model catalog.")
+            )
+          ),
+      ];
+    }
+
+    const rows = models.map((avail) => {
+      const loading = this.availableLoadingKeys.has(avail.key);
+      const loadedOnEndpoint = this.poll.models.filter((m) => m.endpointId === avail.endpointId);
+      const switching = loadedOnEndpoint.length > 0;
+      const confirmingSwitch =
+        switching && !avail.loaded && Date.now() < (this.confirmSwitchUntil.get(avail.key) ?? 0);
+      const metaParts = [];
+      if (avail.sizeBytes) metaParts.push(formatBytes(avail.sizeBytes));
+      if (avail.quant) metaParts.push(avail.quant);
+      if (avail.params) metaParts.push(avail.params);
+      const ctxText = formatContext(avail.contextLength);
+      if (ctxText) metaParts.push(ctxText);
+      if (avail.modelType) metaParts.push(avail.modelType);
+      const statusLabel = avail.loaded ? (avail.status === "listed" ? "Listed" : "Loaded") : "Unloaded";
+      const statusColor = avail.loaded ? (t.ansi2 ?? t.accent) : t.dim;
+
+      const right = avail.loaded
+        ? div()
+            .px(8)
+            .text_size(11)
+            .font_medium()
+            .text_color(statusColor)
+            .tooltip(avail.loadHint || "Already loaded")
+            .child(statusLabel)
+        : avail.loadable
+          ? this.actionButton(
+              t,
+              `llmon-load-${avail.key}`,
+              loading ? "Loading…" : confirmingSwitch ? "Confirm Switch" : switching ? "Switch" : "Load",
+              loading
+                ? "Loading…"
+                : confirmingSwitch
+                  ? "Click again to unload current model(s) on this endpoint and load this one"
+                  : switching
+                    ? `Unload current model(s) on ${avail.endpointName} and load ${avail.displayName}`
+                    : `Load ${avail.displayName}`,
+              (_e, cx) => this.onLoadAvailable(cx, avail),
+              confirmingSwitch
+                ? {
+                    h: 26,
+                    px: 10,
+                    bg: t.ansi1 ?? t.blocked,
+                    color: t.solid_foreground ?? t.foreground,
+                    hoverBg: t.ansi1 ?? t.blocked,
+                    hoverColor: t.solid_foreground ?? t.foreground,
+                  }
+                : { h: 26, px: 10, color: t.foreground }
+            )
+          : div()
+              .px(8)
+              .text_size(11)
+              .text_color(t.dim)
+              .tooltip(avail.loadHint || "Not loadable from this endpoint")
+              .child("Read-only");
+
+      return h_flex()
+        .id(`llmon-avail-${avail.key}`)
+        .p(10)
+        .gap(10)
+        .items_center()
+        .justify_between()
+        .rounded(8)
+        .bg(t.surface ?? t.hover)
+        .opacity(avail.loaded ? 0.75 : 1)
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(4)
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  h_flex()
+                    .px(5)
+                    .h(17)
+                    .flex_none()
+                    .items_center()
+                    .rounded(4)
+                    .bg(t.hover)
+                    .text_size(10)
+                    .font_semibold()
+                    .text_color(badgeColor(t, avail.kind))
+                    .child(avail.badge)
+                )
+                .child(
+                  div()
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .truncate()
+                    .child(avail.displayName)
+                )
+                .child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .flex_none()
+                    .rounded(4)
+                    .bg(t.hover)
+                    .text_size(10)
+                    .font_medium()
+                    .text_color(statusColor)
+                    .child(statusLabel)
+                )
+            )
+            .child(
+              div()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .truncate()
+                .child(avail.endpointName)
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.muted)
+                .truncate()
+                .child(metaParts.length ? metaParts.join("  ·  ") : avail.modelId)
+            )
+        )
+        .child(right);
+    });
+
+    return [header, ...rows];
   }
 
   renderEndpointForm(t) {
@@ -2347,6 +2630,7 @@ export default class LLMon extends View {
           .on_click((_e, cx) => {
             this.activeTab = "models";
             cx.notify();
+            this.refreshAvailable(cx);
           })
           .child(`Models (${this.poll.models.length})`)
       )

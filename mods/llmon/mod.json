@@ -11,7 +11,7 @@
       "title": "Toggle LLMon sidebar",
       "command": "layout.toggle",
       "args": { "id": "llmon" },
-      "words": "llmon llm local models ollama lmstudio llama mlx vllm unload vram"
+      "words": "llmon llm local models ollama lmstudio llama mlx vllm load unload switch vram"
     },
     {
       "title": "Open LLMon settings & details",
