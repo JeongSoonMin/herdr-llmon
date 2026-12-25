@@ -1,4 +1,4 @@
-import { exec, home } from "herdr";
+import { exec, home, window } from "herdr";
 import { PROVIDER_META } from "./config.js";
 
 const LLM_PROCESS_PATTERN =
@@ -80,9 +80,45 @@ function inferEngineFromCommand(command) {
   return { label: "Local LLM", badge: "OA" };
 }
 
+// deps.platform overrides the host probe (tests); window() is the runtime
+// source of truth, falling back to macOS when the host API is unavailable.
+function platformOf(deps) {
+  if (typeof deps?.platform === "string" && deps.platform) return deps.platform;
+  try { return window()?.platform ?? "macos"; } catch { return "macos"; }
+}
+
+// Windows counterpart of the lsof+ps probe: `netstat -ano` maps a LISTENING
+// port to a PID, then `tasklist` names that PID. Only verified LLM-server
+// image names qualify, exactly as the POSIX path verifies the command line.
+async function detectWindowsServerProcess(port, execFn) {
+  const netstatRes = await execFn("netstat", ["-ano", "-p", "TCP"], { timeout: 3000 });
+  if (!netstatRes || netstatRes.code !== 0 || !netstatRes.stdout) return null;
+  const pids = new Set();
+  for (const line of netstatRes.stdout.split(/\r?\n/)) {
+    const m = /^\s*TCP\s+(\S+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i.exec(line);
+    if (!m) continue;
+    if (m[1].endsWith(`:${port}`)) pids.add(Number(m[2]));
+  }
+  for (const pid of pids) {
+    if (!Number.isInteger(pid) || pid <= 4) continue; // 0/4 = System / Idle
+    const tasklistRes = await execFn("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { timeout: 3000 });
+    if (!tasklistRes || tasklistRes.code !== 0 || !tasklistRes.stdout) continue;
+    const row = tasklistRes.stdout.split(/\r?\n/).find((l) => l.trim());
+    const image = row ? /^"([^"]+)"/.exec(row)?.[1] ?? "" : "";
+    const base = image.replace(/\.(exe)$/i, "");
+    if (!LLM_PROCESS_PATTERN.test(base)) continue;
+    const engine = inferEngineFromCommand(base);
+    return { pid, rssBytes: null, command: image, engineLabel: engine.label, badge: engine.badge };
+  }
+  return null;
+}
+
 export async function detectLocalServerProcess(port, deps = {}) {
   if (!port || !Number.isFinite(port)) return null;
   const execFn = deps.execFn ?? exec;
+  if (platformOf(deps) === "windows") {
+    try { return await detectWindowsServerProcess(port, execFn); } catch { return null; }
+  }
   try {
     const lsofRes = await execFn(
       "lsof",
@@ -817,6 +853,15 @@ async function stopVerifiedLocalProcess(endpoint, deps) {
   const proc = await detectLocalServerProcess(port, deps);
   if (!proc) {
     throw new Error(`No recognized local LLM server found listening on port ${port}.`);
+  }
+  if (platformOf(deps) === "windows") {
+    // taskkill /F terminates the process tree; the PID was just verified as an
+    // LLM server by the netstat/tasklist probe above.
+    const res = await execFn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { timeout: 5000 });
+    if (!res || res.code !== 0) {
+      throw new Error((res?.stderr || `Failed to stop PID ${proc.pid}`).trim());
+    }
+    return { method: "process", pid: proc.pid, engineLabel: proc.engineLabel };
   }
   const res = await execFn("kill", ["-TERM", String(proc.pid)], { timeout: 3000 });
   if (!res || res.code !== 0) {

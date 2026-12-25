@@ -1225,7 +1225,7 @@ export default class LLMon extends View {
                 unloading
                   ? "Unloading…"
                   : confirmingStop
-                    ? "Click again to stop local server process (SIGTERM)"
+                    ? `Click again to stop local server process (${window()?.platform === "windows" ? "taskkill" : "SIGTERM"})`
                     : m.unloadHint || `Unload ${m.displayName}`
               )
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
