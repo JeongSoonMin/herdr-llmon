@@ -51,12 +51,23 @@ test("splash models are recognized via owned_by and marked memoryRelease", async
     fetchFn: async () => jsonResponse(200, splashModelsPayload()),
   });
   assert.equal(res.online, true);
-  assert.equal(res.models.length, 2);
-  for (const m of res.models) {
-    assert.equal(m.memoryRelease, true, `${m.modelId} should be memoryRelease`);
-    // No process-kill affordance for splash: release is the safe path.
-    assert.equal(m.unloadable, false);
-  }
+  // The root-bearing alias (full source id) is the same weights as the
+  // short served name it points to, so only the canonical entry is shown.
+  assert.equal(res.models.length, 1);
+  assert.equal(res.models[0].modelId, "qwen4-35b-a3b");
+  assert.equal(res.models[0].memoryRelease, true);
+  // No process-kill affordance for splash: release is the safe path.
+  assert.equal(res.models[0].unloadable, false);
+});
+
+test("splash alias is deduped even when it precedes its root entry", async () => {
+  const payload = splashModelsPayload();
+  payload.data.reverse();
+  const res = await pollEndpoint(SPLASH_ENDPOINT, {
+    fetchFn: async () => jsonResponse(200, payload),
+  });
+  assert.equal(res.models.length, 1);
+  assert.equal(res.models[0].modelId, "qwen4-35b-a3b");
 });
 
 test("non-splash openai models are not marked memoryRelease", async () => {

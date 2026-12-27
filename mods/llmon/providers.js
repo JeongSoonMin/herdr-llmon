@@ -428,6 +428,20 @@ async function pollLlamaCpp(endpoint, deps) {
   });
 }
 
+// Splash serves one resident model under two ids: the short served name and
+// the full source id (e.g. "AtomicChat/...:Q4_K_M"), the latter carrying
+// `root` set to the former. They are the same weights, so drop the
+// root-bearing alias and keep the canonical entry it points to — otherwise
+// the loaded-models list shows the model twice.
+function dedupeSplashAliases(rawList) {
+  return rawList.filter((m) => {
+    if (m?.owned_by !== "splash" || typeof m.root !== "string" || !m.root) return true;
+    const id = String(m.id ?? m.model ?? "");
+    if (m.root === id) return true;
+    return !rawList.some((other) => String(other?.id ?? other?.model ?? "") === m.root);
+  });
+}
+
 async function pollOpenAi(endpoint, deps) {
   const headers = buildHeaders(endpoint);
   const res = await fetchJson(`${endpoint.url}/v1/models`, { headers }, deps);
@@ -438,11 +452,12 @@ async function pollOpenAi(endpoint, deps) {
   if (!rawList || !rawList.every(isValidModelObject)) {
     throw new Error("Unexpected /v1/models response");
   }
+  const deduped = dedupeSplashAliases(rawList);
 
   const local = isLocalUrl(endpoint.url);
   const proc = local ? await detectLocalServerProcess(getPortFromUrl(endpoint.url), deps) : null;
 
-  return rawList.map((m) => {
+  return deduped.map((m) => {
     const id = String(m.id ?? m.model);
     const allowApi = Boolean(endpoint.allowApiUnload);
     const unloadable = Boolean(proc) || allowApi;
@@ -456,7 +471,7 @@ async function pollOpenAi(endpoint, deps) {
       badge: proc?.badge || endpoint.badge || "OA",
       modelId: id,
       displayName: id,
-      sizeBytes: rawList.length === 1 ? (proc?.rssBytes ?? null) : null,
+      sizeBytes: deduped.length === 1 ? (proc?.rssBytes ?? null) : null,
       status: "loaded",
       pid: proc?.pid ?? null,
       unloadable,
@@ -678,7 +693,7 @@ async function fetchAvailableOpenAi(endpoint, deps) {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const rawList = Array.isArray(res.json?.data) ? res.json.data : null;
   if (!rawList || !rawList.every(isValidModelObject)) throw new Error("Unexpected /v1/models response");
-  return rawList.map((m) => {
+  return dedupeSplashAliases(rawList).map((m) => {
     const id = String(m.id ?? m.model);
     return makeAvailableItem(endpoint, {
       modelId: id,
