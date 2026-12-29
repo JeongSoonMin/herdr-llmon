@@ -621,6 +621,13 @@ export default class LLMon extends View {
           timeoutMs: 6000,
           sleepFn: (ms) => cx.sleep(ms),
         });
+        // Re-poll right away so the released model drops out of the loaded
+        // list (splash /status reports the weights as released) instead of
+        // lingering until the next tick as if nothing happened.
+        bumpRevision();
+        this.lastRevision = Number(safeSharedRead("llmon.revision") ?? this.lastRevision);
+        await this.runPoll(cx);
+        if (this.isDetail()) this.refreshAvailable(cx, true);
         this.setFeedback(
           cx,
           "success",

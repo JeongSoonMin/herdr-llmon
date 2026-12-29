@@ -9,7 +9,7 @@ import { register } from "node:module";
 
 register("./runtime-hook.mjs", import.meta.url);
 
-const { pollEndpoint, releaseSplashMemory } = await import("../mods/llmon/providers.js");
+const { pollEndpoint, fetchAvailableEndpoint, releaseSplashMemory } = await import("../mods/llmon/providers.js");
 
 // Remote URL so pollOpenAi skips local process detection (lsof/ps).
 const SPLASH_ENDPOINT = {
@@ -82,6 +82,52 @@ test("non-splash openai models are not marked memoryRelease", async () => {
   assert.equal(res.models[0].memoryRelease, false);
 });
 
+test("released splash weights are not reported as loaded models", async () => {
+  const seen = [];
+  const res = await pollEndpoint(SPLASH_ENDPOINT, {
+    fetchFn: async (url) => {
+      seen.push(url);
+      if (url.endsWith("/status")) {
+        return jsonResponse(200, { weights: { released: true, restoring: false } });
+      }
+      return jsonResponse(200, splashModelsPayload());
+    },
+  });
+  assert.equal(res.online, true);
+  assert.deepEqual(res.models, []);
+  assert.ok(seen.some((u) => u === "http://splash.test:8000/status"));
+});
+
+test("restoring or resident splash weights stay in the loaded list", async () => {
+  for (const weights of [
+    { released: false, restoring: false },
+    { released: true, restoring: true },
+  ]) {
+    const res = await pollEndpoint(SPLASH_ENDPOINT, {
+      fetchFn: async (url) =>
+        url.endsWith("/status")
+          ? jsonResponse(200, { weights })
+          : jsonResponse(200, splashModelsPayload()),
+    });
+    assert.equal(res.models.length, 1);
+    assert.equal(res.models[0].modelId, "qwen4-35b-a3b");
+  }
+});
+
+test("available catalog marks released splash models as unloaded", async () => {
+  const res = await fetchAvailableEndpoint(SPLASH_ENDPOINT, {
+    fetchFn: async (url) =>
+      url.endsWith("/status")
+        ? jsonResponse(200, { weights: { released: true, restoring: false } })
+        : jsonResponse(200, splashModelsPayload()),
+  });
+  assert.equal(res.online, true);
+  assert.equal(res.models.length, 1);
+  assert.equal(res.models[0].loaded, false);
+  assert.equal(res.models[0].status, "released");
+  assert.match(res.models[0].loadHint, /restores them on the next request/i);
+});
+
 test("releaseSplashMemory POSTs to /v1/memory/release and returns the result", async () => {
   let seenUrl = null;
   let seenMethod = null;
@@ -107,5 +153,21 @@ test("releaseSplashMemory throws on non-ok responses", async () => {
         fetchFn: async () => jsonResponse(404, null),
       }),
     /HTTP 404/
+  );
+});
+
+test("releaseSplashMemory surfaces the server error message (409 busy)", async () => {
+  await assert.rejects(
+    () =>
+      releaseSplashMemory(SPLASH_ENDPOINT, {
+        fetchFn: async () =>
+          jsonResponse(409, {
+            error: {
+              message: "the engine is serving requests or restoring its weights; it releases them only while idle",
+              type: "engine_busy",
+            },
+          }),
+      }),
+    /HTTP 409: the engine is serving requests or restoring its weights/
   );
 });

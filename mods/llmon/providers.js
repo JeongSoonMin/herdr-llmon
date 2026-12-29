@@ -442,6 +442,22 @@ function dedupeSplashAliases(rawList) {
   });
 }
 
+// Splash keeps its resident model listed in /v1/models even after
+// POST /v1/memory/release hands the weights back to the OS: /status.weights is
+// the only place that says whether they are actually resident. Returns true
+// only for splash model lists whose weights are released and not restoring.
+async function splashWeightsReleased(models, endpoint, deps) {
+  if (!models.some((m) => m?.owned_by === "splash")) return false;
+  try {
+    const res = await fetchJson(`${endpoint.url}/status`, { headers: buildHeaders(endpoint) }, deps);
+    if (!res.ok || !res.json) return false;
+    const w = res.json.weights;
+    return Boolean(w && w.released === true && w.restoring !== true);
+  } catch {
+    return false;
+  }
+}
+
 async function pollOpenAi(endpoint, deps) {
   const headers = buildHeaders(endpoint);
   const res = await fetchJson(`${endpoint.url}/v1/models`, { headers }, deps);
@@ -453,6 +469,8 @@ async function pollOpenAi(endpoint, deps) {
     throw new Error("Unexpected /v1/models response");
   }
   const deduped = dedupeSplashAliases(rawList);
+  // A released splash model holds no weights, so it is not a loaded model.
+  if (await splashWeightsReleased(deduped, endpoint, deps)) return [];
 
   const local = isLocalUrl(endpoint.url);
   const proc = local ? await detectLocalServerProcess(getPortFromUrl(endpoint.url), deps) : null;
@@ -693,15 +711,20 @@ async function fetchAvailableOpenAi(endpoint, deps) {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const rawList = Array.isArray(res.json?.data) ? res.json.data : null;
   if (!rawList || !rawList.every(isValidModelObject)) throw new Error("Unexpected /v1/models response");
-  return dedupeSplashAliases(rawList).map((m) => {
+  const deduped = dedupeSplashAliases(rawList);
+  const splashReleased = await splashWeightsReleased(deduped, endpoint, deps);
+  return deduped.map((m) => {
     const id = String(m.id ?? m.model);
+    const released = splashReleased && m?.owned_by === "splash";
     return makeAvailableItem(endpoint, {
       modelId: id,
       displayName: id,
-      loaded: true,
-      status: "listed",
+      loaded: !released,
+      status: released ? "released" : "listed",
       loadable: false,
-      loadHint: "No load API for this endpoint — the server decides what to load (JIT)",
+      loadHint: released
+        ? "Weights released — the server restores them on the next request"
+        : "No load API for this endpoint — the server decides what to load (JIT)",
     });
   });
 }
@@ -1013,7 +1036,10 @@ export async function releaseSplashMemory(endpoint, deps = {}) {
     { ...deps, timeoutMs: deps.timeoutMs ?? 6000 }
   );
   if (!res.ok) {
-    throw new Error(`Memory release failed (HTTP ${res.status || "error"})`);
+    // 409 = engine busy serving a request or restoring weights; its JSON error
+    // message says so, which is much more actionable than the status alone.
+    const detail = res.json?.error?.message ? `: ${res.json.error.message}` : "";
+    throw new Error(`Memory release failed (HTTP ${res.status || "error"}${detail})`);
   }
   return res.json;
 }
