@@ -2,7 +2,7 @@ import { exec, home, window } from "herdr";
 import { PROVIDER_META } from "./config.js";
 
 const LLM_PROCESS_PATTERN =
-  /llama-server|mlx_lm|mlx\.server|mlx-serve|omlx|vllm|sglang|tabbyapi|koboldcpp|text-generation-launcher|lmstudio|ollama/i;
+  /llama-server|mlx_lm|mlx\.server|mlx-serve|omlx|vllm|sglang|tabbyapi|koboldcpp|text-generation-launcher|lmstudio|llmster|ollama/i;
 
 export function isLocalUrl(rawUrl) {
   try {
@@ -76,7 +76,7 @@ function inferEngineFromCommand(command) {
   if (/tabbyapi/i.test(cmd)) return { label: "TabbyAPI", badge: "TB" };
   if (/koboldcpp/i.test(cmd)) return { label: "KoboldCpp", badge: "KB" };
   if (/ollama/i.test(cmd)) return { label: "Ollama", badge: "OL" };
-  if (/lmstudio/i.test(cmd)) return { label: "LM Studio", badge: "LM" };
+  if (/llmster|lm[\s_-]?studio/i.test(cmd)) return { label: "LM Studio", badge: "LM" };
   return { label: "Local LLM", badge: "OA" };
 }
 
@@ -90,6 +90,30 @@ function platformOf(deps) {
 // Windows counterpart of the lsof+ps probe: `netstat -ano` maps a LISTENING
 // port to a PID, then `tasklist` names that PID. Only verified LLM-server
 // image names qualify, exactly as the POSIX path verifies the command line.
+// tasklist only reports the image name, so two cases need more than that:
+// "LM Studio.exe" carries a space the pattern would miss, and Python-hosted
+// servers (vLLM, MLX, TabbyAPI) only name the interpreter — for those the
+// command line is fetched via PowerShell, as `ps` provides it on POSIX.
+async function windowsProcessCommandLine(pid, execFn) {
+  try {
+    const res = await execFn(
+      "powershell",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" | Select-Object -ExpandProperty CommandLine`,
+      ],
+      { timeout: 3000 },
+    );
+    if (!res || res.code !== 0) return null;
+    const line = String(res.stdout ?? "").trim();
+    return line || null;
+  } catch {
+    return null;
+  }
+}
+
 async function detectWindowsServerProcess(port, execFn) {
   const netstatRes = await execFn("netstat", ["-ano", "-p", "TCP"], { timeout: 3000 });
   if (!netstatRes || netstatRes.code !== 0 || !netstatRes.stdout) return null;
@@ -106,9 +130,18 @@ async function detectWindowsServerProcess(port, execFn) {
     const row = tasklistRes.stdout.split(/\r?\n/).find((l) => l.trim());
     const image = row ? /^"([^"]+)"/.exec(row)?.[1] ?? "" : "";
     const base = image.replace(/\.(exe)$/i, "");
-    if (!LLM_PROCESS_PATTERN.test(base)) continue;
-    const engine = inferEngineFromCommand(base);
-    return { pid, rssBytes: null, command: image, engineLabel: engine.label, badge: engine.badge };
+    if (!base) continue;
+    if (LLM_PROCESS_PATTERN.test(base.replace(/\s+/g, ""))) {
+      const engine = inferEngineFromCommand(base);
+      return { pid, rssBytes: null, command: image, engineLabel: engine.label, badge: engine.badge };
+    }
+    if (/^(python|pythonw|node)$/i.test(base)) {
+      const cmdline = await windowsProcessCommandLine(pid, execFn);
+      if (cmdline && LLM_PROCESS_PATTERN.test(cmdline)) {
+        const engine = inferEngineFromCommand(cmdline);
+        return { pid, rssBytes: null, command: cmdline, engineLabel: engine.label, badge: engine.badge };
+      }
+    }
   }
   return null;
 }
@@ -774,7 +807,6 @@ export async function loadModel(available, endpoint, deps = {}) {
     throw new Error(`Model is not loadable from this endpoint: ${available?.displayName ?? available?.modelId ?? "unknown"}`);
   }
   const execFn = deps.execFn ?? exec;
-  const homeFn = deps.homeFn ?? home;
   const headers = buildHeaders(endpoint, { "Content-Type": "application/json" });
   const local = isLocalUrl(endpoint.url);
   const modelId = available.modelId;
@@ -807,13 +839,8 @@ export async function loadModel(available, endpoint, deps = {}) {
         port && port !== 1234
           ? ["load", modelId, "--host", `127.0.0.1:${port}`]
           : ["load", modelId];
-      const lmsHome = `${homeFn()}/.lmstudio/bin/lms`;
       try {
-        await execFirstAvailable(
-          ["lms", lmsHome, "/opt/homebrew/bin/lms", "/usr/local/bin/lms"],
-          lmsArgs,
-          execFn
-        );
+        await execFirstAvailable(lmsCandidates(deps), lmsArgs, execFn);
         return { method: "cli", detail: "lms load" };
       } catch (cliErr) {
         throw new Error(
@@ -868,6 +895,17 @@ export async function pollAllEndpoints(endpoints, deps = {}) {
   };
 }
 
+// LM Studio ships its `lms` CLI under ~/.lmstudio/bin (lms.exe on Windows);
+// bare `lms` covers PATH installs, the homebrew paths cover macOS.
+function lmsCandidates(deps = {}) {
+  const homeFn = deps.homeFn ?? home;
+  const base = `${homeFn()}/.lmstudio/bin/lms`;
+  const candidates = ["lms", base];
+  if (platformOf(deps) === "windows") candidates.push(`${base}.exe`);
+  candidates.push("/opt/homebrew/bin/lms", "/usr/local/bin/lms");
+  return candidates;
+}
+
 async function execFirstAvailable(candidates, args, execFn) {
   let lastErr = null;
   for (const bin of candidates) {
@@ -910,7 +948,6 @@ async function stopVerifiedLocalProcess(endpoint, deps) {
 
 export async function unloadModel(model, endpoint, deps = {}) {
   const execFn = deps.execFn ?? exec;
-  const homeFn = deps.homeFn ?? home;
   const headers = buildHeaders(endpoint, { "Content-Type": "application/json" });
   const local = isLocalUrl(endpoint.url);
 
@@ -969,13 +1006,8 @@ export async function unloadModel(model, endpoint, deps = {}) {
         port && port !== 1234
           ? ["unload", model.modelId, "--host", `127.0.0.1:${port}`]
           : ["unload", model.modelId];
-      const lmsHome = `${homeFn()}/.lmstudio/bin/lms`;
       try {
-        await execFirstAvailable(
-          ["lms", lmsHome, "/opt/homebrew/bin/lms", "/usr/local/bin/lms"],
-          lmsArgs,
-          execFn
-        );
+        await execFirstAvailable(lmsCandidates(deps), lmsArgs, execFn);
         return { method: "cli", detail: "lms unload" };
       } catch (cliErr) {
         throw new Error(
