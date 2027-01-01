@@ -9,7 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import fs from "node:fs/promises";
-import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -60,6 +60,76 @@ async function makeFixtureHome() {
 }
 
 const homeDeps = (dir) => ({ homeFn: () => dir, platform: "macos" });
+
+// --- Windows (PowerShell) simulation ----------------------------------------
+// Real PowerShell does not exist on the test host, so this stub emulates the
+// scripts logs.js issues against the fixture home: Get-ChildItem depth-2
+// newest by mtime, Test-Path, Get-Content -Tail, and the $paths
+// LastWriteTime ranking. It asserts every call goes through `powershell`
+// and parses the single-quoted -LiteralPath literals back out.
+function psLiteral(script, occurrence = 0) {
+  const matches = [...script.matchAll(/'((?:[^']|'')*)'/g)];
+  return matches[occurrence] ? matches[occurrence][1].replace(/''/g, "'") : "";
+}
+
+function windowsStubExec(cmd, args = []) {
+  if (cmd !== "powershell") {
+    return Promise.resolve({ code: 127, stdout: "", stderr: `unexpected ${cmd}` });
+  }
+  const script = args[args.length - 1] ?? "";
+  if (script.includes("Get-ChildItem")) {
+    const root = psLiteral(script);
+    const found = [];
+    const walk = (dir, depth) => {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const p = join(dir, e.name);
+        if (e.isFile() && e.name.toLowerCase().endsWith(".log") && depth <= 2) found.push(p);
+        else if (e.isDirectory() && depth < 2) walk(p, depth + 1);
+      }
+    };
+    walk(root, 1);
+    found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    return Promise.resolve({ code: 0, stdout: found[0] ? `${found[0]}\r\n` : "", stderr: "" });
+  }
+  if (script.includes("Test-Path") && script.includes("exit 0")) {
+    let ok = false;
+    try {
+      ok = statSync(psLiteral(script)).isFile();
+    } catch {}
+    return Promise.resolve({ code: ok ? 0 : 1, stdout: "", stderr: "" });
+  }
+  if (script.includes("Get-Content")) {
+    const tail = Number(/-Tail\s+(\d+)/.exec(script)?.[1] ?? 400);
+    try {
+      const lines = readFileSync(psLiteral(script), "utf8").split(/\r?\n/);
+      if (lines.length && lines[lines.length - 1] === "") lines.pop();
+      return Promise.resolve({ code: 0, stdout: lines.slice(-tail).join("\r\n") + "\r\n", stderr: "" });
+    } catch (err) {
+      return Promise.resolve({ code: 1, stdout: "", stderr: String(err.message) });
+    }
+  }
+  if (script.includes("$paths")) {
+    const paths = [...script.matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'"));
+    const existing = paths.filter((p) => {
+      try {
+        return statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    });
+    existing.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    return Promise.resolve({ code: 0, stdout: existing[0] ? `${existing[0]}\r\n` : "", stderr: "" });
+  }
+  return Promise.resolve({ code: 1, stdout: "", stderr: "unrecognized powershell script" });
+}
+
+const windowsDeps = (dir) => ({ homeFn: () => dir, platform: "windows", execFn: windowsStubExec });
 
 const ENDPOINTS = [
   { id: "lmstudio", kind: "lmstudio", enabled: true },
@@ -139,9 +209,20 @@ test("discoverLogSources skips disabled kinds and missing dirs", async () => {
   assert.equal(sources.length, 2); // main + bionic roots still have files
 });
 
-test("discoverLogSources returns nothing on windows or empty home", async () => {
+test("discoverLogSources finds newest file per app dir plus ollama on windows", async () => {
   const dir = await makeFixtureHome();
-  assert.deepEqual(await discoverLogSources(ENDPOINTS, { ...homeDeps(dir), platform: "windows" }), []);
+  const sources = await discoverLogSources(ENDPOINTS, windowsDeps(dir));
+  assert.equal(sources.length, 3);
+
+  const byLabel = Object.fromEntries(sources.map((s) => [s.label, s]));
+  // mtime wins over filename order: 01.1 was written after 02.1.
+  assert.ok(byLabel["LM Studio"].path.endsWith("2026-12-01.1.log"));
+  assert.ok(byLabel["LM Studio Bionic"].path.endsWith("2026-12-05.1.log"));
+  assert.ok(byLabel.Ollama.path.endsWith(join(".ollama", "logs", "server.log")));
+});
+
+test("discoverLogSources returns nothing on empty home", async () => {
+  assert.deepEqual(await discoverLogSources(ENDPOINTS, { homeFn: () => "", platform: "windows" }), []);
   assert.deepEqual(await discoverLogSources(ENDPOINTS, { homeFn: () => "", platform: "macos" }), []);
 });
 
@@ -288,6 +369,39 @@ test("fetchLogTail returns the last N lines and caps at LOG_MAX_LINES", async ()
 
   const small = await fetchLogTail(path, { maxLines: 3 });
   assert.deepEqual(small.lines, ["line-497", "line-498", "line-499"]);
+});
+
+test("pickActiveLogSourceKey prefers the root whose log was written last on windows", async () => {
+  const dir = await makeFixtureHome();
+  const stale = new Date(Date.now() - 7200_000);
+  utimesSync(join(dir, ".lmstudio", "server-logs", "2026-12", "2026-12-01.1.log"), stale, stale);
+  utimesSync(join(dir, ".lmstudio", "server-logs", "2026-12", "2026-12-02.1.log"), stale, stale);
+
+  const sources = await discoverLogSources(
+    [{ id: "lmstudio", kind: "lmstudio", enabled: true }],
+    windowsDeps(dir),
+  );
+  const picked = await pickActiveLogSourceKey(
+    sources,
+    [{ endpointId: "lmstudio", kind: "lmstudio", online: true, models: [{}] }],
+    windowsDeps(dir),
+  );
+  assert.equal(picked, sources.find((s) => s.label === "LM Studio Bionic").key);
+});
+
+test("fetchLogTail reads the last N lines via PowerShell on windows", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llmon-tail-win-"));
+  const path = join(dir, "server.log");
+  writeFileSync(path, `${Array.from({ length: 10 }, (_, i) => `line-${i}`).join("\n")}\n`);
+
+  const res = await fetchLogTail(path, { platform: "windows", execFn: windowsStubExec, maxLines: 3 });
+  assert.deepEqual(res, { ok: true, path, lines: ["line-7", "line-8", "line-9"] });
+
+  const missing = await fetchLogTail(join(dir, "nope.log"), {
+    platform: "windows",
+    execFn: windowsStubExec,
+  });
+  assert.equal(missing.ok, false);
 });
 
 test("fetchLogTail reports missing files instead of throwing", async () => {

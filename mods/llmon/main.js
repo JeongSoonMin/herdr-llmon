@@ -1035,7 +1035,9 @@ export default class LLMon extends View {
               // Nothing chosen yet (first open of the Logs tab) or the previous
               // pick vanished: default to an LLM server that is active right now
               // (loaded models in the latest poll), else discovery order.
-              const activeKey = await pickActiveLogSourceKey(sources, this.poll?.statuses ?? []);
+              const activeKey = await pickActiveLogSourceKey(sources, this.poll?.statuses ?? [], {
+                platform: window()?.platform,
+              });
               this.logSelectedKey = activeKey ?? sources[0]?.key ?? null;
             }
           }
@@ -1046,7 +1048,7 @@ export default class LLMon extends View {
           this.logLines = [];
           this.logError = null;
         } else {
-          const res = await fetchLogTail(selected.path);
+          const res = await fetchLogTail(selected.path, { platform: window()?.platform });
           if (this.logClosed) return;
           if (res.ok) {
             this.logLines = res.lines ?? [];

@@ -65,7 +65,13 @@ export function splitLogLines(text) {
   // colour codes would show up as escape mojibake.
   const s = stripAnsi(text);
   if (!s) return [];
-  const body = s.endsWith("\n") ? s.slice(0, -1) : s;
+  // One trailing newline only (CRLF on Windows, LF on POSIX): stripAnsi leaves
+  // \r as content, but a line-ending \r is terminator, not content.
+  const body = s.endsWith("\r\n")
+    ? s.slice(0, -2)
+    : s.endsWith("\n") || s.endsWith("\r")
+      ? s.slice(0, -1)
+      : s;
   return body.split(/\r?\n/);
 }
 
@@ -75,6 +81,75 @@ function stdoutLines(res) {
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+/** PowerShell output and home() on Windows use backslashes; store forward slashes. */
+function normalizeSlashes(path) {
+  return String(path ?? "").replace(/\\/g, "/");
+}
+
+// Windows has no find/ls/tail/test toolchain, so discovery and tailing go
+// through PowerShell (ships with Windows 10+). Paths are passed as
+// single-quoted -LiteralPath literals, so a quote in a path is doubled
+// instead of shell-escaped, and no user data ever reaches a shell parser.
+function psQuote(value) {
+  return `'${String(value ?? "").replace(/'/g, "''")}'`;
+}
+
+async function runPowerShell(deps, script, timeout = 3000) {
+  const execFn = deps.execFn ?? exec;
+  return execFn("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout });
+}
+
+// Newest *.log within depth 2 of root, by LastWriteTime — the Windows
+// counterpart of `find -maxdepth 2` + `ls -t`.
+async function windowsFindNewestLog(rootDir, deps) {
+  const script = [
+    `$root = ${psQuote(rootDir)}`,
+    `Get-ChildItem -LiteralPath $root -Recurse -Filter '*.log' -File -ErrorAction SilentlyContinue |`,
+    `  Where-Object { ($_.FullName.Substring($root.Length) -replace '^[/\\\\]+', '' -split '[/\\\\]').Count -le 2 } |`,
+    `  Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName`,
+  ].join("\n");
+  try {
+    const res = await runPowerShell(deps, script);
+    if (!res || res.code !== 0) return null;
+    const first = stdoutLines(res)[0];
+    return first ? normalizeSlashes(first) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function windowsTestFile(path, deps) {
+  try {
+    const res = await runPowerShell(
+      deps,
+      `if (Test-Path -LiteralPath ${psQuote(path)} -PathType Leaf) { exit 0 } else { exit 1 }`,
+      2000,
+    );
+    return Boolean(res && res.code === 0);
+  } catch {
+    return false;
+  }
+}
+
+// Newest of the given existing files by LastWriteTime (the Windows
+// counterpart of `ls -t` on the candidate list).
+async function windowsNewestPath(paths, deps) {
+  if (!paths.length) return null;
+  const script = [
+    `$paths = @(${paths.map((p) => psQuote(p)).join(", ")})`,
+    `$paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |`,
+    `  Sort-Object { (Get-Item -LiteralPath $_).LastWriteTime } -Descending | Select-Object -First 1`,
+  ].join("\n");
+  try {
+    const res = await runPowerShell(deps, script);
+    if (!res || res.code !== 0) return null;
+    const first = stdoutLines(res)[0];
+    return first ? normalizeSlashes(first) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -148,7 +223,7 @@ function compareKeys(a, b) {
  */
 export async function discoverLogSources(endpoints, deps = {}) {
   const platform = String(deps.platform ?? "macos");
-  if (platform === "windows") return []; // no find/ls/tail toolchain assumed
+  const isWindows = platform === "windows";
   const homeDir = String((deps.homeFn ?? home)() ?? "").replace(/\/+$/, "");
   if (!homeDir) return [];
 
@@ -177,6 +252,10 @@ export async function discoverLogSources(endpoints, deps = {}) {
       },
     ];
     for (const root of roots) {
+      if (isWindows) {
+        addSource(`lmstudio::${root.dir}`, root.label, await windowsFindNewestLog(root.dir, deps));
+        continue;
+      }
       const files = await findLogFiles(root.dir, deps);
       if (!files.length) continue;
       addSource(`lmstudio::${root.dir}`, root.label, await newestLogFile(files, deps));
@@ -186,6 +265,10 @@ export async function discoverLogSources(endpoints, deps = {}) {
   for (const ep of enabled.filter((e) => e.kind === "ollama")) {
     const serverLog = joinPath(homeDir, ".ollama", "logs", "server.log");
     if (pathsSeen.has(serverLog)) continue;
+    if (isWindows) {
+      if (await windowsTestFile(serverLog, deps)) addSource(`ollama::${ep.id}`, ep.name || "Ollama", serverLog);
+      continue;
+    }
     const execFn = deps.execFn ?? exec;
     try {
       const res = await execFn("test", ["-f", serverLog], { timeout: 2000 });
@@ -203,6 +286,10 @@ export async function discoverLogSources(endpoints, deps = {}) {
   const splashLog = joinPath(homeDir, ".cache", "splash", "splash-m1.log");
   for (const ep of enabled.filter((e) => e.kind === "openai")) {
     if (pathsSeen.has(splashLog)) break;
+    if (isWindows && (await windowsTestFile(splashLog, deps))) {
+      addSource(`openai::${ep.id}`, ep.name || "Splash", splashLog);
+      continue;
+    }
     const execFn = deps.execFn ?? exec;
     try {
       const res = await execFn("test", ["-f", splashLog], { timeout: 2000 });
@@ -249,8 +336,15 @@ export async function pickActiveLogSourceKey(sources, statuses, deps = {}) {
   if (!candidates.length) return null;
   if (candidates.length === 1) return candidates[0].key;
 
-  // Several roots for one active kind: a single `ls -t` ranks them newest-first,
-  // i.e. the root whose log is being written right now is the active server.
+  // Several roots for one active kind: a single `ls -t` (PowerShell
+  // LastWriteTime on Windows) ranks them newest-first, i.e. the root whose
+  // log is being written right now is the active server.
+  if (String(deps.platform ?? "") === "windows") {
+    const newest = await windowsNewestPath(candidates.map((c) => c.path), deps);
+    const hit = candidates.find((c) => c.path === newest);
+    if (hit) return hit.key;
+    return candidates[0].key;
+  }
   const execFn = deps.execFn ?? exec;
   try {
     const res = await execFn("ls", ["-t", "--", ...candidates.map((c) => c.path)], { timeout: 3000 });
@@ -267,8 +361,9 @@ export async function pickActiveLogSourceKey(sources, statuses, deps = {}) {
   return candidates[0].key;
 }
 
-// Last N lines of a log file via `tail` (avoids readTextFile's size cap on
-// large, fast-growing logs). Never throws; failures come back as { ok:false }.
+// Last N lines of a log file via `tail` (PowerShell Get-Content -Tail on
+// Windows), avoiding readTextFile's size cap on large, fast-growing logs.
+// Never throws; failures come back as { ok:false }.
 /**
  * @param {string | null} path
  * @param {LogDeps} [deps]
@@ -279,6 +374,25 @@ export async function fetchLogTail(path, deps = {}) {
   if (!path) return { ok: false, error: "No log file selected" };
   const maxLines =
     Number.isFinite(deps.maxLines) && deps.maxLines > 0 ? Math.floor(deps.maxLines) : LOG_MAX_LINES;
+  if (String(deps.platform ?? "") === "windows") {
+    try {
+      const res = await runPowerShell(
+        deps,
+        `Get-Content -LiteralPath ${psQuote(path)} -Tail ${maxLines} -Encoding UTF8 -ErrorAction Stop`,
+        4000,
+      );
+      if (!res) return { ok: false, error: "powershell failed to run" };
+      if (res.code !== 0) {
+        return {
+          ok: false,
+          error: String(res.stderr ?? "").trim() || `powershell exited with ${res.code}`,
+        };
+      }
+      return { ok: true, path, lines: splitLogLines(res.stdout) };
+    } catch (err) {
+      return { ok: false, error: String(err?.message ?? err) };
+    }
+  }
   try {
     const res = await execFn("tail", ["-n", String(maxLines), path], { timeout: 4000 });
     if (!res) return { ok: false, error: "tail failed to run" };
